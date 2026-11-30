@@ -10,6 +10,7 @@ import {
   type ScopedVars,
   toDataFrame,
 } from '@grafana/data';
+import { t } from '@grafana/i18n';
 
 import { AzureHealthModelsQueryType } from '../dataquery';
 import { type AzureMonitorQuery } from '../types/query';
@@ -233,7 +234,11 @@ export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
           notices: [
             {
               severity: 'warning',
-              text: `${failed.length} of ${results.length} Health Model entity reads failed; see each entity's error field`,
+              text: t(
+                'components.health-models-datasource.entity-reads-failed',
+                "{{failed}} of {{total}} Health Model entity reads failed; see each entity's error field",
+                { failed: failed.length, total: results.length }
+              ),
             },
           ],
         };

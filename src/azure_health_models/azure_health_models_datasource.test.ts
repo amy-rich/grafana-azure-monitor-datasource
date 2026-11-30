@@ -354,7 +354,9 @@ describe('AzureHealthModelsDatasource', () => {
         expect(result.errors?.[0].status).toBe(400);
         expect(result.data).toEqual([]);
       } else {
-        expect((result.data[3] as DataFrame).fields[0].values[0].error).toBe('The requested API version is unavailable');
+        expect((result.data[3] as DataFrame).fields[0].values[0].error).toBe(
+          'The requested API version is unavailable'
+        );
       }
     });
 
@@ -372,6 +374,9 @@ describe('AzureHealthModelsDatasource', () => {
       if (mode !== 'empty') {
         expect(frame.fields[0].values[1]).toEqual({ entityName: 'failed-entity', error: '403 Forbidden' });
         expect(frame.meta?.notices?.[0].severity).toBe('warning');
+        expect(frame.meta?.notices?.[0].text).toBe(
+          `${mode === 'all' ? 2 : 1} of 2 Health Model entity reads failed; see each entity's error field`
+        );
       }
       if (mode === 'all') {
         expect(result.errors?.[0].message).toContain('All 2 Health Model entity reads failed');

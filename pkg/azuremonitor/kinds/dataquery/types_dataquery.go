@@ -479,6 +479,8 @@ func NewAzureTracesFilter() *AzureTracesFilter {
 }
 
 type AzureHealthModelsQuery struct {
+	// Saved data-plane URL for the selected Health Model.
+	DataplaneUrl *string `json:"dataplaneUrl,omitempty"`
 	// Full ARM resource ID of the selected Health Model.
 	HealthModelResourceId *string `json:"healthModelResourceId,omitempty"`
 	// Type of health model query to run.
