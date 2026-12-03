@@ -1,16 +1,23 @@
 package healthmodels
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
+
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
+
+	"github.com/grafana/grafana-azure-monitor-datasource/pkg/azuremonitor/utils"
 )
 
+const ARMApiVersion = "2026-12-01-preview"
 const DataPlaneAPIVersion = "2026-10-01-preview"
-
-var entityPathPattern = regexp.MustCompile(`^/?api/entities/[a-zA-Z0-9][a-zA-Z0-9-]{1,258}[a-zA-Z0-9](/transitions)?$`)
+const maxPages = 50
 
 func ValidateEndpoint(endpoint, configuredURL string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
@@ -32,32 +39,75 @@ func ValidateEndpoint(endpoint, configuredURL string) (*url.URL, error) {
 	return u, nil
 }
 
-func NewDataPlaneRequest(req *http.Request, configuredURL string) (*http.Request, error) {
-	params := req.URL.Query()
-	endpoint, err := ValidateEndpoint(params.Get("dataplaneUrl"), configuredURL)
+func requestURL(base, path string, params url.Values) (*url.URL, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("Health Models requires a valid HTTPS service URL")
+	}
+	u = u.JoinPath(path)
+	u.RawQuery = params.Encode()
+	return u, nil
+}
+
+func getJSON(ctx context.Context, client *http.Client, target *url.URL, result any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	operation, err := url.Parse(params.Get("path"))
-	if err != nil || operation.IsAbs() || operation.Host != "" || operation.User != nil ||
-		operation.Fragment != "" || !entityPathPattern.MatchString(operation.EscapedPath()) {
-		return nil, fmt.Errorf("path must be a Health Models entity snapshot or transitions operation")
+	req.Header.Set("Accept", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		return backend.DownstreamError(err)
 	}
-	query := operation.Query()
-	for key, values := range params {
-		if key != "dataplaneUrl" && key != "path" {
-			query[key] = values
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			log.DefaultLogger.Warn("Failed to close Health Models response body", "err", err)
 		}
-	}
-	if query.Get("api-version") != DataPlaneAPIVersion {
-		return nil, fmt.Errorf("Health Models data-plane requests require api-version=%s", DataPlaneAPIVersion)
-	}
-	target := endpoint.JoinPath(operation.Path)
-	target.RawQuery = query.Encode()
-	upstream, err := http.NewRequestWithContext(req.Context(), http.MethodGet, target.String(), nil)
+	}()
+	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, err
+		return backend.DownstreamError(fmt.Errorf("read Health Models response: %w", err))
 	}
-	upstream.Header.Set("Accept", "application/json")
-	return upstream, nil
+	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
+		return utils.CreateResponseErrorFromStatusCode(res.StatusCode, res.Status, body)
+	}
+	if err := json.Unmarshal(body, result); err != nil {
+		return backend.DownstreamError(fmt.Errorf("decode Health Models response: %w", err))
+	}
+	return nil
+}
+
+func getPages(ctx context.Context, client *http.Client, initial *url.URL) ([]json.RawMessage, error) {
+	var records []json.RawMessage
+	seen := make(map[string]bool)
+	current := initial
+	for {
+		if seen[current.String()] {
+			return nil, fmt.Errorf("Health Models pagination repeated a page")
+		}
+		seen[current.String()] = true
+		var page struct {
+			Value    []json.RawMessage `json:"value"`
+			NextLink string            `json:"nextLink"`
+		}
+		if err := getJSON(ctx, client, current, &page); err != nil {
+			return nil, err
+		}
+		if page.Value == nil {
+			return nil, fmt.Errorf("Health Models list response must contain a value array")
+		}
+		records = append(records, page.Value...)
+		if page.NextLink == "" {
+			return records, nil
+		}
+		next, err := current.Parse(page.NextLink)
+		if err != nil || next.Scheme != initial.Scheme || next.Host != initial.Host ||
+			next.User != nil || next.Fragment != "" || next.EscapedPath() != initial.EscapedPath() {
+			return nil, fmt.Errorf("Health Models nextLink must stay on the original endpoint and operation")
+		}
+		if len(seen) >= maxPages {
+			return nil, fmt.Errorf("Health Models pagination exceeded %d pages", maxPages)
+		}
+		current = next
+	}
 }

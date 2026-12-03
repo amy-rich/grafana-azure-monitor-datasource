@@ -2,8 +2,10 @@ package healthmodels
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -13,6 +15,15 @@ import (
 
 const testAudience = "https://data.cloudhealth.azure.com"
 const testEndpoint = "https://model-1.data.cloudhealth.azure.com"
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}
+}
 
 func TestValidateEndpoint(t *testing.T) {
 	for _, endpoint := range []string{testAudience, testEndpoint, testEndpoint + "/models/model-1", testEndpoint + ":443"} {
@@ -28,50 +39,73 @@ func TestValidateEndpoint(t *testing.T) {
 		require.Error(t, err, endpoint)
 	}
 	_, err := ValidateEndpoint("https://model.custom.example", "https://custom.example")
-	require.NoError(t, err, "customized environments use their configured endpoint")
+	require.NoError(t, err)
 }
 
-func TestNewDataPlaneRequest(t *testing.T) {
-	type contextKey struct{}
-	for _, operation := range []string{"api/entities/child-entity", "/api/entities/child-entity/transitions"} {
-		t.Run(operation, func(t *testing.T) {
-			params := url.Values{
-				"dataplaneUrl": {testEndpoint + "/models/model-1"},
-				"path":         {operation + "?api-version=" + DataPlaneAPIVersion + "&nextMarker=page-2"},
-				"timestamp":    {"2026-11-24T23:00:00Z"},
-			}
-			req := httptest.NewRequest(http.MethodGet, "/healthmodels?"+params.Encode(), nil)
-			req = req.WithContext(context.WithValue(req.Context(), contextKey{}, "resource-context"))
-			req.Header.Set("Authorization", "browser-token")
-			req.Header.Set("Cookie", "browser-cookie")
-			upstream, err := NewDataPlaneRequest(req, testAudience)
-			require.NoError(t, err)
-			require.Equal(t, "resource-context", upstream.Context().Value(contextKey{}))
-			require.Equal(t, "model-1.data.cloudhealth.azure.com", upstream.URL.Host)
-			require.Equal(t, "/models/model-1/"+strings.TrimLeft(operation, "/"), upstream.URL.Path)
-			require.Equal(t, DataPlaneAPIVersion, upstream.URL.Query().Get("api-version"))
-			require.Equal(t, "page-2", upstream.URL.Query().Get("nextMarker"))
-			require.Equal(t, "2026-11-24T23:00:00Z", upstream.URL.Query().Get("timestamp"))
-			require.Empty(t, upstream.Header.Get("Authorization"))
-			require.Empty(t, upstream.Header.Get("Cookie"))
-			require.Equal(t, "application/json", upstream.Header.Get("Accept"))
-			require.Nil(t, upstream.Body)
+func TestGetPages(t *testing.T) {
+	initial, err := url.Parse(testEndpoint + "/api/entities/child-entity/transitions?api-version=" + DataPlaneAPIVersion)
+	require.NoError(t, err)
+	requests := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		if req.URL.Query().Get("nextMarker") == "" {
+			return jsonResponse(200, `{"value":[{"newState":"Healthy"}],"nextLink":"?nextMarker=second"}`), nil
+		}
+		return jsonResponse(200, `{"value":[{"newState":"Unhealthy"}]}`), nil
+	})}
+	records, err := getPages(context.Background(), client, initial)
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	require.Equal(t, 2, requests)
+}
+
+func TestGetPagesRejectsInvalidContinuations(t *testing.T) {
+	initial, err := url.Parse(testEndpoint + "/api/entities/child-entity/transitions")
+	require.NoError(t, err)
+	for _, next := range []string{
+		"https://attacker.test/api/entities/child-entity/transitions",
+		"/api/entities/other-entity/transitions", "?repeat=true", "#fragment",
+	} {
+		t.Run(next, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				body, err := json.Marshal(map[string]any{"value": []any{}, "nextLink": next})
+				require.NoError(t, err)
+				return jsonResponse(200, string(body)), nil
+			})}
+			_, err := getPages(context.Background(), client, initial)
+			require.Error(t, err)
+			require.LessOrEqual(t, calls, 2)
 		})
 	}
 }
 
-func TestNewDataPlaneRequestRejectsUnsupportedOperations(t *testing.T) {
-	for _, operation := range []string{
-		"", "https://attacker.test/api/entities/child-entity", "//attacker.test/api/entities/child-entity",
-		"api/entities/../other", "api/entities/%2e%2e", "api/entities/ab",
-		"api/entities/child-entity/delete", "api/entities/child-entity#fragment",
-		"api/entities/child-entity%2ftransitions", "api/entities/child-entity?api-version=other",
-	} {
-		t.Run(operation, func(t *testing.T) {
-			params := url.Values{"dataplaneUrl": {testEndpoint}, "path": {operation}}
-			req := httptest.NewRequest(http.MethodGet, "/healthmodels?"+params.Encode(), nil)
-			_, err := NewDataPlaneRequest(req, testAudience)
+func TestGetPagesRejectsTruncationAndMalformedLists(t *testing.T) {
+	initial, err := url.Parse(testEndpoint + "/api/entities/child-entity/transitions")
+	require.NoError(t, err)
+	for _, mode := range []string{"limit", "missing", "null", "wrong type"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				body := fmt.Sprintf(`{"value":[],"nextLink":"?page=%d"}`, calls)
+				switch mode {
+				case "missing":
+					body = `{}`
+				case "null":
+					body = `{"value":null}`
+				case "wrong type":
+					body = `{"value":{}}`
+				}
+				return jsonResponse(200, body), nil
+			})}
+			_, err := getPages(context.Background(), client, initial)
 			require.Error(t, err)
+			if mode == "limit" {
+				require.ErrorContains(t, err, "exceeded")
+				require.Equal(t, maxPages, calls)
+			}
 		})
 	}
 }

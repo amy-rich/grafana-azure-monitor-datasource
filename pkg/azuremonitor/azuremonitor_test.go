@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -760,18 +761,40 @@ func TestNewQueryMux_UnhandledQueryTypeErrorSource(t *testing.T) {
 	}
 }
 
-func TestHealthModelsQueriesReportServerSideExecutionUnsupported(t *testing.T) {
+func TestHealthModelsQueriesExecuteThroughBackendMux(t *testing.T) {
+	const modelID = "/subscriptions/sub-a/resourceGroups/rg/providers/Microsoft.CloudHealth/healthmodels/model-1"
+	armClient := &http.Client{Transport: RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body := `{"value":[]}`
+		if req.URL.Path == modelID {
+			body = fmt.Sprintf(`{"id":%q,"name":"model-1","properties":{"dataPlaneUri":"https://model-1.data.cloudhealth.azure.com"}}`, modelID)
+		} else if strings.HasSuffix(req.URL.Path, "/entities") {
+			body = `{"value":[{"id":"child","name":"child-entity","properties":{}}]}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	healthCalls := 0
+	healthClient := &http.Client{Transport: RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		healthCalls++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"entityName":"child-entity","healthState":"Healthy"}`))}, nil
+	})}
 	ds := &DataSource{
 		info: types.DatasourceInfo{Services: map[string]types.DatasourceService{
-			azureHealthModels: {URL: "https://data.cloudhealth.azure.com", HTTPClient: &http.Client{}},
+			azureMonitor:      {URL: "https://management.azure.com", HTTPClient: armClient},
+			azureHealthModels: {URL: "https://data.cloudhealth.azure.com", HTTPClient: healthClient},
 		}},
 		executors: map[string]azDatasourceExecutor{azureHealthModels: &healthmodels.Datasource{}},
 	}
 	ds.queryMux = ds.newQueryMux()
 	result, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
-		Queries: []backend.DataQuery{{RefID: "A", QueryType: azureHealthModels}},
+		Headers: map[string]string{"FromAlert": "true"},
+		Queries: []backend.DataQuery{{
+			RefID: "A", QueryType: azureHealthModels,
+			JSON:      json.RawMessage(fmt.Sprintf(`{"azureHealthModels":{"healthModelResourceId":%q,"queryType":"Entity Health Snapshot"}}`, modelID)),
+			TimeRange: backend.TimeRange{To: time.Date(2026, 11, 24, 23, 0, 0, 0, time.UTC)},
+		}},
 	})
 	require.NoError(t, err)
-	require.ErrorContains(t, result.Responses["A"].Error, "server-side queries")
-	require.Equal(t, backend.ErrorSourceDownstream, result.Responses["A"].ErrorSource)
+	require.NoError(t, result.Responses["A"].Error)
+	require.Len(t, result.Responses["A"].Frames, 4)
+	require.Equal(t, 1, healthCalls)
 }

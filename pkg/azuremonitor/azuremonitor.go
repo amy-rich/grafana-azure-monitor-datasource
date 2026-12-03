@@ -43,7 +43,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		azureResourceGraph: &resourcegraph.AzureResourceGraphDatasource{Proxy: proxy, Logger: logger},
 		azureTraces:        logAnalytics,
 		traceExemplar:      logAnalytics,
-		azureHealthModels:  &healthmodels.Datasource{Proxy: proxy},
+		azureHealthModels:  &healthmodels.Datasource{},
 	}
 
 	instance, err := NewInstanceSettings(clientProvider, executors, logger)(ctx, settings)
