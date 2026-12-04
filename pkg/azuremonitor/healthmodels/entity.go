@@ -30,53 +30,50 @@ type entityTransition struct {
 	OccurredAt    time.Time `json:"occurredAt"`
 }
 
-func readEntity(ctx context.Context, client *http.Client, endpoint *url.URL, name string, timeRange backend.TimeRange, history bool) entityResult {
-	result := entityResult{EntityName: name}
-	path := "/api/entities/" + name
-	params := url.Values{"api-version": {DataPlaneAPIVersion}}
-	if history {
-		path += "/transitions"
-		params.Set("startAt", timeRange.From.UTC().Format(time.RFC3339Nano))
-		params.Set("endAt", timeRange.To.UTC().Format(time.RFC3339Nano))
-	} else {
-		params.Set("timestamp", timeRange.To.UTC().Format(time.RFC3339Nano))
-	}
-	target, err := requestURL(endpoint.String(), path, params)
+func readEntitySnapshot(ctx context.Context, client *http.Client, endpoint *url.URL, name string, timestamp time.Time) entityResult {
+	params := url.Values{"api-version": {DataPlaneAPIVersion}, "timestamp": {timestamp.UTC().Format(time.RFC3339Nano)}}
+	target, err := requestURL(endpoint.String(), "/api/entities/"+name, params)
 	if err != nil {
-		result.Error = err.Error()
-		return result
+		return entityFailure(name, err)
 	}
-	if err := fetchEntity(ctx, client, target, history, &result); err != nil {
-		result.Error = err.Error()
-		result.ErrorSource = backend.ErrorResponseWithErrorSource(err).ErrorSource
-		result.Snapshot, result.Transitions = entitySnapshot{}, nil
+	var snapshot entitySnapshot
+	if err := getJSON(ctx, client, target, &snapshot); err != nil {
+		return entityFailure(name, err)
+	}
+	if snapshot.EntityName != name || snapshot.HealthState == "" {
+		return entityFailure(name, fmt.Errorf("the snapshot is missing its expected entityName or healthState"))
+	}
+	return entityResult{EntityName: name, Snapshot: snapshot}
+}
+
+func readEntityHistory(ctx context.Context, client *http.Client, endpoint *url.URL, name string, timeRange backend.TimeRange) entityResult {
+	params := url.Values{
+		"api-version": {DataPlaneAPIVersion},
+		"startAt":     {timeRange.From.UTC().Format(time.RFC3339Nano)},
+		"endAt":       {timeRange.To.UTC().Format(time.RFC3339Nano)},
+	}
+	target, err := requestURL(endpoint.String(), "/api/entities/"+name+"/transitions", params)
+	if err != nil {
+		return entityFailure(name, err)
+	}
+	transitions, err := getPages(ctx, client, target)
+	if err != nil {
+		return entityFailure(name, err)
+	}
+	result := entityResult{EntityName: name}
+	for _, raw := range transitions {
+		var transition entityTransition
+		if err := json.Unmarshal(raw, &transition); err != nil {
+			return entityFailure(name, backend.PluginError(fmt.Errorf("decode Health Models transition: %w", err)))
+		}
+		if transition.PreviousState == "" || transition.NewState == "" || transition.OccurredAt.IsZero() {
+			return entityFailure(name, fmt.Errorf("Health Models history contains a malformed transition"))
+		}
+		result.Transitions = append(result.Transitions, transition)
 	}
 	return result
 }
 
-func fetchEntity(ctx context.Context, client *http.Client, target *url.URL, history bool, result *entityResult) error {
-	if !history {
-		if err := getJSON(ctx, client, target, &result.Snapshot); err != nil {
-			return err
-		}
-		if result.Snapshot.EntityName != result.EntityName || result.Snapshot.HealthState == "" {
-			return fmt.Errorf("the snapshot is missing its expected entityName or healthState")
-		}
-		return nil
-	}
-	transitions, err := getPages(ctx, client, target)
-	if err != nil {
-		return err
-	}
-	for _, raw := range transitions {
-		var transition entityTransition
-		if err := json.Unmarshal(raw, &transition); err != nil {
-			return backend.PluginError(fmt.Errorf("decode Health Models transition: %w", err))
-		}
-		if transition.PreviousState == "" || transition.NewState == "" || transition.OccurredAt.IsZero() {
-			return fmt.Errorf("Health Models history contains a malformed transition")
-		}
-		result.Transitions = append(result.Transitions, transition)
-	}
-	return nil
+func entityFailure(name string, err error) entityResult {
+	return entityResult{EntityName: name, Error: err.Error(), ErrorSource: backend.ErrorResponseWithErrorSource(err).ErrorSource}
 }

@@ -107,14 +107,20 @@ func TestBackendQueryResolvesEndpointAndBuildsFrames(t *testing.T) {
 				require.Equal(t, "Child", record["displayName"])
 				if history {
 					require.Equal(t, "transitions", frame.Name)
+					require.Equal(t, "/api/entities/child-entity/transitions", entityRequest.URL.Path)
 					require.Equal(t, "2026-11-24T22:00:00Z", entityRequest.URL.Query().Get("startAt"))
 					require.Equal(t, "2026-11-24T23:00:00Z", entityRequest.URL.Query().Get("endAt"))
+					require.Empty(t, entityRequest.URL.Query().Get("timestamp"))
 					require.Equal(t, "2026-11-23T00:00:00Z", record["occurredAt"])
 					require.Equal(t, "Unknown", record["previousState"])
 					require.Equal(t, "Healthy", record["newState"])
 					require.Equal(t, data.FieldTypeNullableTime, frame.Fields[0].Type())
 				} else {
 					require.Equal(t, "snapshots", frame.Name)
+					require.Equal(t, "/api/entities/child-entity", entityRequest.URL.Path)
+					require.Equal(t, "2026-11-24T23:00:00Z", entityRequest.URL.Query().Get("timestamp"))
+					require.Empty(t, entityRequest.URL.Query().Get("startAt"))
+					require.Empty(t, entityRequest.URL.Query().Get("endAt"))
 					require.Equal(t, "Healthy", record["healthState"])
 					require.Equal(t, "2026-11-24T23:00:00Z", record["timestamp"])
 					require.Equal(t, data.FieldTypeTime, frame.Fields[0].Type())
@@ -503,7 +509,7 @@ func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
 }
 
 func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
-	for _, mode := range []string{"missing model", "relative path", "wrong subscription", "unknown type", "invalid range"} {
+	for _, mode := range []string{"missing model", "relative path", "wrong subscription", "unknown type", "invalid range", "missing history start", "missing snapshot end"} {
 		t.Run(mode, func(t *testing.T) {
 			query := testQuery(true)
 			switch mode {
@@ -517,6 +523,11 @@ func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
 				query.JSON = json.RawMessage(strings.Replace(string(query.JSON), "Entity Health History", "invalid", 1))
 			case "invalid range":
 				query.TimeRange.From = query.TimeRange.To
+			case "missing history start":
+				query.TimeRange.From = time.Time{}
+			case "missing snapshot end":
+				query = testQuery(false)
+				query.TimeRange.To = time.Time{}
 			}
 			calls := 0
 			info, client := testServices(func(req *http.Request) (*http.Response, error) {

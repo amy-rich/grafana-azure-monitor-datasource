@@ -1,6 +1,7 @@
 package healthmodels
 
 import (
+	"fmt"
 	"sort"
 	"time"
 
@@ -47,16 +48,33 @@ func relationshipsFrame(refID string, relationships []relationshipDefinition) *d
 	return frame
 }
 
-func responseFrame(query backend.DataQuery, entities []entityDefinition, results []entityResult, history bool) *data.Frame {
-	var resultFrame *data.Frame
-	if history {
-		resultFrame = historyFrame(entities, results)
-	} else {
-		resultFrame = snapshotFrame(entities, results, query.TimeRange.To)
-	}
-	resultFrame.RefID = query.RefID
+func entityResponse(refID string, resultFrame *data.Frame, results []entityResult, relationships []relationshipDefinition) backend.DataResponse {
+	resultFrame.RefID = refID
 	resultFrame.Meta = &data.FrameMeta{PreferredVisualization: data.VisTypeTable}
-	return resultFrame
+	failed, firstFailure := 0, ""
+	errorSource := backend.ErrorSourceDownstream
+	for _, result := range results {
+		if result.Error != "" {
+			failed++
+			if result.ErrorSource == backend.ErrorSourcePlugin {
+				errorSource = backend.ErrorSourcePlugin
+			}
+			if firstFailure == "" {
+				firstFailure = fmt.Sprintf("%s: %s", result.EntityName, result.Error)
+			}
+		}
+	}
+	response := backend.DataResponse{}
+	if failed > 0 {
+		resultFrame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning,
+			Text: fmt.Sprintf("%d of %d Health Model entity reads failed; see each entity's error field", failed, len(results))})
+		if failed == len(results) {
+			response = backend.ErrorResponseWithErrorSource(backend.NewErrorWithSource(
+				fmt.Errorf("all %d Health Model entity reads failed; first failure for %s", failed, firstFailure), errorSource))
+		}
+	}
+	response.Frames = data.Frames{resultFrame, relationshipsFrame(refID, relationships)}
+	return response
 }
 
 func snapshotFrame(entities []entityDefinition, results []entityResult, timestamp time.Time) *data.Frame {
