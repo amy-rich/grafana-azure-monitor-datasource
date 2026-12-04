@@ -16,6 +16,7 @@ type entityResult struct {
 	Snapshot    entitySnapshot
 	Transitions []entityTransition
 	Error       string
+	ErrorSource backend.ErrorSource
 }
 
 type entitySnapshot struct {
@@ -47,6 +48,7 @@ func readEntity(ctx context.Context, client *http.Client, endpoint *url.URL, nam
 	}
 	if err := fetchEntity(ctx, client, target, history, &result); err != nil {
 		result.Error = err.Error()
+		result.ErrorSource = backend.ErrorResponseWithErrorSource(err).ErrorSource
 		result.Snapshot, result.Transitions = entitySnapshot{}, nil
 	}
 	return result
@@ -68,7 +70,10 @@ func fetchEntity(ctx context.Context, client *http.Client, target *url.URL, hist
 	}
 	for _, raw := range transitions {
 		var transition entityTransition
-		if err := json.Unmarshal(raw, &transition); err != nil || transition.PreviousState == "" || transition.NewState == "" || transition.OccurredAt.IsZero() {
+		if err := json.Unmarshal(raw, &transition); err != nil {
+			return backend.PluginError(fmt.Errorf("decode Health Models transition: %w", err))
+		}
+		if transition.PreviousState == "" || transition.NewState == "" || transition.OccurredAt.IsZero() {
 			return fmt.Errorf("Health Models history contains a malformed transition")
 		}
 		result.Transitions = append(result.Transitions, transition)

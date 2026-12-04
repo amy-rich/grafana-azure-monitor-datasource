@@ -34,7 +34,10 @@ func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backe
 	for _, query := range queries {
 		result, err := executeQuery(ctx, query, info, client, audience)
 		if err != nil {
-			result = backend.ErrorResponseWithErrorSource(backend.DownstreamError(err))
+			if !backend.IsPluginError(err) {
+				err = backend.DownstreamError(err)
+			}
+			result = backend.ErrorResponseWithErrorSource(err)
 		}
 		response.Responses[query.RefID] = result
 	}
@@ -44,7 +47,7 @@ func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backe
 func executeQuery(ctx context.Context, query backend.DataQuery, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
 	var model dataquery.AzureMonitorQuery
 	if err := json.Unmarshal(query.JSON, &model); err != nil {
-		return backend.DataResponse{}, fmt.Errorf("decode Health Models query: %w", err)
+		return backend.DataResponse{}, backend.PluginError(fmt.Errorf("decode Health Models query: %w", err))
 	}
 	healthQuery := model.AzureHealthModels
 	if healthQuery == nil || healthQuery.HealthModelResourceId == nil || healthQuery.QueryType == nil {
@@ -103,7 +106,10 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	seen := make(map[string]bool)
 	for i, raw := range entityRecords {
 		entity := &entities[i]
-		if err := json.Unmarshal(raw, entity); err != nil || entity.ID == "" || !entityNamePattern.MatchString(entity.Name) || entity.Properties == nil || seen[entity.Name] {
+		if err := json.Unmarshal(raw, entity); err != nil {
+			return backend.DataResponse{}, backend.PluginError(fmt.Errorf("decode Health Models entity: %w", err))
+		}
+		if entity.ID == "" || !entityNamePattern.MatchString(entity.Name) || entity.Properties == nil || seen[entity.Name] {
 			return backend.DataResponse{}, fmt.Errorf("the entity list contains a malformed or duplicate entity")
 		}
 		names[i], seen[entity.Name] = entity.Name, true
@@ -126,9 +132,13 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	}
 	resultFrame := responseFrame(query, entities, results, history)
 	failed, firstFailure := 0, ""
+	errorSource := backend.ErrorSourceDownstream
 	for _, result := range results {
 		if result.Error != "" {
 			failed++
+			if result.ErrorSource == backend.ErrorSourcePlugin {
+				errorSource = backend.ErrorSourcePlugin
+			}
 			if firstFailure == "" {
 				firstFailure = fmt.Sprintf("%s: %s", result.EntityName, result.Error)
 			}
@@ -139,8 +149,8 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 		resultFrame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning,
 			Text: fmt.Sprintf("%d of %d Health Model entity reads failed; see each entity's error field", failed, len(results))})
 		if failed == len(results) {
-			response = backend.ErrorResponseWithErrorSource(backend.DownstreamError(
-				fmt.Errorf("all %d Health Model entity reads failed; first failure for %s", failed, firstFailure)))
+			response = backend.ErrorResponseWithErrorSource(backend.NewErrorWithSource(
+				fmt.Errorf("all %d Health Model entity reads failed; first failure for %s", failed, firstFailure), errorSource))
 		}
 	}
 	response.Frames = data.Frames{resultFrame}

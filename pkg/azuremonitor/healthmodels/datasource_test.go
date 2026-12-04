@@ -253,6 +253,71 @@ func TestBackendQueryCancellation(t *testing.T) {
 	require.Empty(t, response.Responses["A"].Frames)
 }
 
+func TestBackendQueryPreservesErrorSources(t *testing.T) {
+	for _, mode := range []string{"query", "model", "entity list", "entity", "snapshot", "transition list", "transition", "HTTP", "connection"} {
+		t.Run(mode, func(t *testing.T) {
+			query := testQuery(mode == "transition list" || mode == "transition")
+			if mode == "query" {
+				query.JSON = json.RawMessage(`{"azureHealthModels":`)
+			}
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case mode == "model":
+					return jsonResponse(200, `{"id":`), nil
+				case mode == "entity list" && strings.HasSuffix(req.URL.Path, "/entities"):
+					return jsonResponse(200, `{"value":{}}`), nil
+				case mode == "entity" && strings.HasSuffix(req.URL.Path, "/entities"):
+					return jsonResponse(200, `{"value":[{"name":123}]}`), nil
+				case mode == "HTTP":
+					return jsonResponse(403, `{"error":{"message":"Access denied"}}`), nil
+				case mode == "connection":
+					return nil, fmt.Errorf("connection failed")
+				}
+				return armResponse(req)
+			}, func(req *http.Request) (*http.Response, error) {
+				if mode == "transition" {
+					return jsonResponse(200, `{"value":[{"previousState":"Healthy","newState":"Unhealthy","occurredAt":"invalid"}]}`), nil
+				}
+				return jsonResponse(200, `{"entityName":`), nil
+			})
+			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{query}, info, client, testAudience, false)
+			require.NoError(t, err)
+			result := response.Responses["A"]
+			require.Error(t, result.Error)
+			expectedSource := backend.ErrorSourcePlugin
+			if mode == "HTTP" || mode == "connection" {
+				expectedSource = backend.ErrorSourceDownstream
+			}
+			require.Equal(t, expectedSource, result.ErrorSource)
+			if expectedSource == backend.ErrorSourcePlugin {
+				require.ErrorContains(t, result.Error, "decode Health Models")
+			}
+		})
+	}
+}
+
+func TestBackendQueryMixedFailuresPreservePluginErrorSource(t *testing.T) {
+	info, client := testServices(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/entities") {
+			return jsonResponse(200, `{"value":[{"id":"a","name":"denied-entity","properties":{}},{"id":"b","name":"malformed-entity","properties":{}}]}`), nil
+		}
+		return armResponse(req)
+	}, func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "denied-entity") {
+			return jsonResponse(403, `{"error":{"message":"Access denied"}}`), nil
+		}
+		return jsonResponse(200, `{"entityName":`), nil
+	})
+	response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(false)}, info, client, testAudience, false)
+	require.NoError(t, err)
+	result := response.Responses["A"]
+	require.ErrorContains(t, result.Error, "all 2")
+	require.Equal(t, backend.ErrorSourcePlugin, result.ErrorSource)
+	require.Len(t, result.Frames, 1)
+	require.Contains(t, frameRecord(t, result.Frames[0], 0)["error"], "Access denied")
+	require.Contains(t, frameRecord(t, result.Frames[0], 1)["error"], "decode Health Models response")
+}
+
 func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 	for _, mode := range []string{"empty", "snapshot", "history"} {
 		t.Run(mode, func(t *testing.T) {
@@ -367,6 +432,7 @@ func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
 			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{query}, info, client, testAudience, false)
 			require.NoError(t, err)
 			require.Error(t, response.Responses["A"].Error)
+			require.Equal(t, backend.ErrorSourceDownstream, response.Responses["A"].ErrorSource)
 			require.Zero(t, calls)
 		})
 	}

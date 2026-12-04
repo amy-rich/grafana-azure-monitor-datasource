@@ -75,7 +75,7 @@ func getJSON(ctx context.Context, client *http.Client, target *url.URL, result a
 		return utils.CreateResponseErrorFromStatusCode(res.StatusCode, res.Status, body)
 	}
 	if err := json.Unmarshal(body, result); err != nil {
-		return backend.DownstreamError(fmt.Errorf("decode Health Models response: %w", err))
+		return backend.PluginError(fmt.Errorf("decode Health Models response: %w", err))
 	}
 	return nil
 }
