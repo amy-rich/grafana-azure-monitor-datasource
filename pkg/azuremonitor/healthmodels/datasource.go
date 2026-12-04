@@ -114,7 +114,12 @@ func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID s
 		return backend.DataResponse{}, err
 	}
 	frame := historyFrame(resources.entities, results)
-	return entityResponse(query.RefID, frame, results, resources.relationships), nil
+	response := entityResponse(query.RefID, frame, results, resources.relationships)
+	errors := entityErrorsFrame(query.RefID, resources.entities, results)
+	if errors.Rows() > 0 {
+		response.Frames = append(response.Frames, errors)
+	}
+	return response, nil
 }
 
 func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time, info types.DatasourceInfo, client *http.Client, audience string) (*queryResources, error) {

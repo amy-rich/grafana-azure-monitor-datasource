@@ -97,32 +97,25 @@ func snapshotFrame(entities []entityDefinition, results []entityResult, timestam
 
 func historyFrame(entities []entityDefinition, results []entityResult) *data.Frame {
 	type row struct {
-		timestamp     *time.Time
+		timestamp     time.Time
 		entity        entityDefinition
 		previousState *string
 		newState      *string
-		err           string
 	}
 	var rows []row
 	for i, result := range results {
 		if result.Error != "" {
-			rows = append(rows, row{entity: entities[i], err: result.Error})
 			continue
 		}
 		for _, transition := range result.Transitions {
-			timestamp := transition.OccurredAt.UTC()
-			rows = append(rows, row{timestamp: &timestamp, entity: entities[i], previousState: &transition.PreviousState, newState: &transition.NewState})
+			rows = append(rows, row{timestamp: transition.OccurredAt.UTC(), entity: entities[i], previousState: &transition.PreviousState, newState: &transition.NewState})
 		}
 	}
-	// Failed reads have no event timestamp and sort after real transitions.
 	sort.SliceStable(rows, func(i, j int) bool {
-		if rows[i].timestamp == nil {
-			return false
-		}
-		return rows[j].timestamp == nil || rows[i].timestamp.Before(*rows[j].timestamp)
+		return rows[i].timestamp.Before(rows[j].timestamp)
 	})
 	frame := data.NewFrame("transitions",
-		data.NewField("occurredAt", nil, []*time.Time{}),
+		data.NewField("occurredAt", nil, []time.Time{}),
 		data.NewField("entityId", nil, []string{}),
 		data.NewField("entityName", nil, []string{}),
 		data.NewField("displayName", nil, []string{}),
@@ -130,7 +123,23 @@ func historyFrame(entities []entityDefinition, results []entityResult) *data.Fra
 		data.NewField("newState", nil, []*string{}),
 		data.NewField("error", nil, []string{}))
 	for _, row := range rows {
-		frame.AppendRow(row.timestamp, row.entity.ID, row.entity.Name, row.entity.Properties.DisplayName, row.previousState, row.newState, row.err)
+		frame.AppendRow(row.timestamp, row.entity.ID, row.entity.Name, row.entity.Properties.DisplayName, row.previousState, row.newState, "")
+	}
+	return frame
+}
+
+func entityErrorsFrame(refID string, entities []entityDefinition, results []entityResult) *data.Frame {
+	frame := data.NewFrame("errors",
+		data.NewField("entityId", nil, []string{}),
+		data.NewField("entityName", nil, []string{}),
+		data.NewField("displayName", nil, []string{}),
+		data.NewField("error", nil, []string{}))
+	frame.RefID = refID
+	frame.Meta = &data.FrameMeta{PreferredVisualization: data.VisTypeTable}
+	for i, result := range results {
+		if result.Error != "" {
+			frame.AppendRow(entities[i].ID, result.EntityName, entities[i].Properties.DisplayName, result.Error)
+		}
 	}
 	return frame
 }

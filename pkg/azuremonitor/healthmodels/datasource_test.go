@@ -114,7 +114,7 @@ func TestBackendQueryResolvesEndpointAndBuildsFrames(t *testing.T) {
 					require.Equal(t, "2026-11-23T00:00:00Z", record["occurredAt"])
 					require.Equal(t, "Unknown", record["previousState"])
 					require.Equal(t, "Healthy", record["newState"])
-					require.Equal(t, data.FieldTypeNullableTime, frame.Fields[0].Type())
+					require.Equal(t, data.FieldTypeTime, frame.Fields[0].Type())
 				} else {
 					require.Equal(t, "snapshots", frame.Name)
 					require.Equal(t, "/api/entities/child-entity", entityRequest.URL.Path)
@@ -188,15 +188,38 @@ func TestBackendQueryKeepsPartialAndAllEntityFailures(t *testing.T) {
 				response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(history)}, info, client, testAudience, false)
 				require.NoError(t, err)
 				result := response.Responses["A"]
-				require.Len(t, result.Frames, 2)
-				require.Contains(t, frameRecord(t, result.Frames[0], 1)["error"], "Health read denied")
-				failure := frameRecord(t, result.Frames[0], 1)
-				require.Equal(t, "failed-entity", failure["entityName"])
 				if history {
-					require.Nil(t, failure["occurredAt"])
-					require.Nil(t, failure["previousState"])
-					require.Nil(t, failure["newState"])
+					require.Len(t, result.Frames, 3)
+					transitions, failures := result.Frames[0], result.Frames[2]
+					require.Equal(t, data.FieldTypeTime, transitions.Fields[0].Type())
+					require.Equal(t, "errors", failures.Name)
+					require.Equal(t, "A", failures.RefID)
+					failedCount, eventCount := 1, 1
+					if all {
+						failedCount, eventCount = 2, 0
+					}
+					require.Equal(t, eventCount, transitions.Rows())
+					require.Equal(t, failedCount, failures.Rows())
+					for i := 0; i < transitions.Rows(); i++ {
+						event := frameRecord(t, transitions, i)
+						require.Equal(t, "healthy-entity", event["entityName"])
+						require.Equal(t, "2026-11-24T22:30:00Z", event["occurredAt"])
+						require.Equal(t, "Healthy", event["newState"])
+					}
+					failure := frameRecord(t, failures, failedCount-1)
+					require.Equal(t, "failed-entity", failure["entityName"])
+					require.Contains(t, failure["error"], "Health read denied")
+					require.NotContains(t, failure, "occurredAt")
+					require.NotContains(t, failure, "newState")
+					for _, frame := range result.Frames {
+						_, err := frame.MarshalArrow()
+						require.NoError(t, err)
+					}
 				} else {
+					require.Len(t, result.Frames, 2)
+					failure := frameRecord(t, result.Frames[0], 1)
+					require.Equal(t, "failed-entity", failure["entityName"])
+					require.Contains(t, failure["error"], "Health read denied")
 					require.Nil(t, failure["healthState"])
 				}
 				require.Len(t, result.Frames[0].Meta.Notices, 1)
@@ -344,7 +367,7 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 				require.NoError(t, response.Responses["A"].Error)
 				require.Len(t, response.Responses["A"].Frames, 2)
 				require.Zero(t, response.Responses["A"].Frames[0].Rows())
-				require.Equal(t, data.FieldTypeNullableTime, response.Responses["A"].Frames[0].Fields[0].Type())
+				require.Equal(t, data.FieldTypeTime, response.Responses["A"].Frames[0].Fields[0].Type())
 			} else {
 				require.Error(t, response.Responses["A"].Error)
 			}
