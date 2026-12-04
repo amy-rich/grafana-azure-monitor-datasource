@@ -35,8 +35,6 @@ func armResponse(req *http.Request) (*http.Response, error) {
 		return jsonResponse(200, fmt.Sprintf(`{"id":%q,"name":"model-1","location":"uksouth","tags":{"keep":"yes"},"properties":{"dataPlaneUri":%q}}`, testModelID, testEndpoint)), nil
 	case testModelID + "/entities":
 		return jsonResponse(200, `{"value":[{"id":"child-id","name":"child-entity","properties":{"displayName":"Child"}}]}`), nil
-	case testModelID + "/relationships":
-		return jsonResponse(200, `{"value":[]}`), nil
 	default:
 		return nil, fmt.Errorf("unexpected ARM operation: %s", req.URL)
 	}
@@ -50,7 +48,11 @@ func testServices(arm, health roundTripFunc) (types.DatasourceInfo, *http.Client
 
 func frameRecord(t *testing.T, frame *data.Frame, index int) map[string]any {
 	t.Helper()
-	body, err := json.Marshal(frame.Fields[0].At(index))
+	values := make(map[string]any, len(frame.Fields))
+	for _, field := range frame.Fields {
+		values[field.Name] = field.At(index)
+	}
+	body, err := json.Marshal(values)
 	require.NoError(t, err)
 	var record map[string]any
 	require.NoError(t, json.Unmarshal(body, &record))
@@ -80,29 +82,64 @@ func TestBackendQueryResolvesEndpointAndBuildsFrames(t *testing.T) {
 				require.NoError(t, err)
 				result := response.Responses["A"]
 				require.NoError(t, result.Error)
-				require.Len(t, result.Frames, 4)
-				require.Equal(t, 3, armCalls)
-				for i, name := range []string{"healthModel", "entities", "relationships"} {
-					require.Equal(t, name, result.Frames[i].Name)
-					require.Equal(t, "A", result.Frames[i].RefID)
-					require.Equal(t, data.FieldTypeNullableJSON, result.Frames[i].Fields[0].Type())
+				require.Len(t, result.Frames, 1)
+				require.Equal(t, 2, armCalls)
+				for _, frame := range result.Frames {
+					_, err := frame.MarshalArrow()
+					require.NoError(t, err)
+					require.Equal(t, data.VisType(data.VisTypeTable), frame.Meta.PreferredVisualization)
+					for _, field := range frame.Fields {
+						require.NotEqual(t, data.FieldTypeNullableJSON, field.Type())
+					}
 				}
-				require.Equal(t, map[string]any{"keep": "yes"}, frameRecord(t, result.Frames[0], 0)["tags"])
 				require.Equal(t, "model-1.data.cloudhealth.azure.com", entityRequest.URL.Host)
 				require.Equal(t, DataPlaneAPIVersion, entityRequest.URL.Query().Get("api-version"))
 				require.Equal(t, "application/json", entityRequest.Header.Get("Accept"))
 				require.Nil(t, client.CheckRedirect)
 				require.Nil(t, info.Services[types.RouteAzureMonitor].HTTPClient.CheckRedirect)
-				record := frameRecord(t, result.Frames[3], 0)
+				frame := result.Frames[0]
+				record := frameRecord(t, frame, 0)
+				require.Equal(t, "A", frame.RefID)
+				require.Equal(t, "child-id", record["entityId"])
+				require.Equal(t, "child-entity", record["entityName"])
+				require.Equal(t, "Child", record["displayName"])
 				if history {
-					require.Equal(t, "transitions", result.Frames[3].Name)
+					require.Equal(t, "transitions", frame.Name)
 					require.Equal(t, "2026-11-24T22:00:00Z", entityRequest.URL.Query().Get("startAt"))
 					require.Equal(t, "2026-11-24T23:00:00Z", entityRequest.URL.Query().Get("endAt"))
-					require.Contains(t, fmt.Sprint(record["transitions"]), "2026-11-23")
+					require.Equal(t, "2026-11-23T00:00:00Z", record["occurredAt"])
+					require.Equal(t, "Unknown", record["previousState"])
+					require.Equal(t, "Healthy", record["newState"])
+					require.Equal(t, data.FieldTypeNullableTime, frame.Fields[0].Type())
 				} else {
-					require.Equal(t, "snapshots", result.Frames[3].Name)
-					require.Equal(t, "Healthy", record["snapshot"].(map[string]any)["healthState"])
+					require.Equal(t, "snapshots", frame.Name)
+					require.Equal(t, "Healthy", record["healthState"])
+					require.Equal(t, "2026-11-24T23:00:00Z", record["timestamp"])
+					require.Equal(t, data.FieldTypeTime, frame.Fields[0].Type())
 				}
+				encoded, err := json.Marshal(frame)
+				require.NoError(t, err)
+				var serialized struct {
+					Schema struct {
+						Fields []struct {
+							Name string `json:"name"`
+							Type string `json:"type"`
+						} `json:"fields"`
+					} `json:"schema"`
+					Data struct {
+						Values [][]any `json:"values"`
+					} `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(encoded, &serialized))
+				require.Equal(t, "time", serialized.Schema.Fields[0].Type)
+				for _, field := range serialized.Schema.Fields[1:] {
+					require.Equal(t, "string", field.Type, field.Name)
+				}
+				expectedTime := testQuery(history).TimeRange.To
+				if history {
+					expectedTime = time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+				}
+				require.Equal(t, float64(expectedTime.UnixMilli()), serialized.Data.Values[0][0])
 			})
 		}
 	}
@@ -123,37 +160,51 @@ func TestBackendQueryIgnoresLegacyBrowserEndpoint(t *testing.T) {
 }
 
 func TestBackendQueryKeepsPartialAndAllEntityFailures(t *testing.T) {
-	for _, all := range []bool{false, true} {
-		t.Run(fmt.Sprint(all), func(t *testing.T) {
-			info, client := testServices(func(req *http.Request) (*http.Response, error) {
-				if strings.HasSuffix(req.URL.Path, "/entities") {
-					return jsonResponse(200, `{"value":[{"id":"a","name":"healthy-entity","properties":{}},{"id":"b","name":"failed-entity","properties":{}}]}`), nil
+	for _, history := range []bool{false, true} {
+		for _, all := range []bool{false, true} {
+			t.Run(fmt.Sprintf("history=%t/all=%t", history, all), func(t *testing.T) {
+				info, client := testServices(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/entities") {
+						return jsonResponse(200, `{"value":[{"id":"a","name":"healthy-entity","properties":{}},{"id":"b","name":"failed-entity","properties":{}}]}`), nil
+					}
+					return armResponse(req)
+				}, func(req *http.Request) (*http.Response, error) {
+					if all || strings.Contains(req.URL.Path, "failed-entity") {
+						return jsonResponse(403, `{"error":{"code":"Forbidden","message":"Health read denied"}}`), nil
+					}
+					if history {
+						return jsonResponse(200, `{"value":[{"previousState":"Unknown","newState":"Healthy","occurredAt":"2026-11-24T22:30:00Z"}]}`), nil
+					}
+					return jsonResponse(200, `{"entityName":"healthy-entity","healthState":"Healthy"}`), nil
+				})
+				response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(history)}, info, client, testAudience, false)
+				require.NoError(t, err)
+				result := response.Responses["A"]
+				require.Len(t, result.Frames, 1)
+				require.Contains(t, frameRecord(t, result.Frames[0], 1)["error"], "Health read denied")
+				failure := frameRecord(t, result.Frames[0], 1)
+				require.Equal(t, "failed-entity", failure["entityName"])
+				if history {
+					require.Nil(t, failure["occurredAt"])
+					require.Nil(t, failure["previousState"])
+					require.Nil(t, failure["newState"])
+				} else {
+					require.Nil(t, failure["healthState"])
 				}
-				return armResponse(req)
-			}, func(req *http.Request) (*http.Response, error) {
-				if all || strings.HasSuffix(req.URL.Path, "failed-entity") {
-					return jsonResponse(403, `{"error":{"code":"Forbidden","message":"Health read denied"}}`), nil
+				require.Len(t, result.Frames[0].Meta.Notices, 1)
+				if all {
+					require.ErrorContains(t, result.Error, "all 2")
+					require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
+				} else {
+					require.NoError(t, result.Error)
 				}
-				return jsonResponse(200, `{"entityName":"healthy-entity","healthState":"Healthy"}`), nil
 			})
-			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(false)}, info, client, testAudience, false)
-			require.NoError(t, err)
-			result := response.Responses["A"]
-			require.Len(t, result.Frames, 4)
-			require.Contains(t, frameRecord(t, result.Frames[3], 1)["error"], "Health read denied")
-			require.Len(t, result.Frames[3].Meta.Notices, 1)
-			if all {
-				require.ErrorContains(t, result.Error, "all 2")
-				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
-			} else {
-				require.NoError(t, result.Error)
-			}
-		})
+		}
 	}
 }
 
 func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
-	for _, mode := range []string{"ARM error", "missing URL", "unsafe URL", "wrong model", "duplicate entity", "malformed relationship"} {
+	for _, mode := range []string{"ARM error", "missing URL", "unsafe URL", "wrong model", "duplicate entity"} {
 		t.Run(mode, func(t *testing.T) {
 			var healthCalls atomic.Int32
 			info, client := testServices(func(req *http.Request) (*http.Response, error) {
@@ -162,8 +213,6 @@ func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
 					return jsonResponse(400, `{"error":{"code":"NoRegisteredProviderFound","message":"API version unavailable"}}`), nil
 				case mode == "duplicate entity" && strings.HasSuffix(req.URL.Path, "/entities"):
 					return jsonResponse(200, `{"value":[{"id":"a","name":"child-entity","properties":{}},{"id":"b","name":"child-entity","properties":{}}]}`), nil
-				case mode == "malformed relationship" && strings.HasSuffix(req.URL.Path, "/relationships"):
-					return jsonResponse(200, `{"value":[{"id":"a","name":"link","properties":{}}]}`), nil
 				case req.URL.Path == testModelID && (mode == "missing URL" || mode == "unsafe URL" || mode == "wrong model"):
 					id, endpoint := testModelID, ""
 					if mode == "unsafe URL" {
@@ -220,9 +269,75 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 			require.NoError(t, err)
 			if mode == "empty" {
 				require.NoError(t, response.Responses["A"].Error)
-				require.Equal(t, []any{}, frameRecord(t, response.Responses["A"].Frames[3], 0)["transitions"])
+				require.Len(t, response.Responses["A"].Frames, 1)
+				require.Zero(t, response.Responses["A"].Frames[0].Rows())
+				require.Equal(t, data.FieldTypeNullableTime, response.Responses["A"].Frames[0].Fields[0].Type())
 			} else {
 				require.Error(t, response.Responses["A"].Error)
+			}
+		})
+	}
+}
+
+func TestBackendQueryHistoryFlattensAndSortsTransitions(t *testing.T) {
+	info, client := testServices(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/entities"):
+			if req.URL.Query().Get("page") == "2" {
+				return jsonResponse(200, `{"value":[{"id":"b","name":"second-entity","properties":{}}]}`), nil
+			}
+			return jsonResponse(200, `{"value":[{"id":"a","name":"first-entity","properties":{"displayName":"First"}}],"nextLink":"?page=2"}`), nil
+		default:
+			return armResponse(req)
+		}
+	}, func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "first-entity") {
+			if req.URL.Query().Get("page") == "2" {
+				return jsonResponse(200, `{"value":[{"previousState":"Unknown","newState":"Healthy","occurredAt":"2026-11-24T23:10:00.1234567+01:00"}]}`), nil
+			}
+			return jsonResponse(200, `{"value":[{"previousState":"Healthy","newState":"Degraded","occurredAt":"2026-11-24T22:50:00Z"}],"nextLink":"?page=2"}`), nil
+		}
+		return jsonResponse(200, `{"value":[{"previousState":"Unknown","newState":"Unhealthy","occurredAt":"2026-11-24T22:30:00Z"}]}`), nil
+	})
+	response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(true)}, info, client, testAudience, false)
+	require.NoError(t, err)
+	result := response.Responses["A"]
+	require.NoError(t, result.Error)
+	require.Len(t, result.Frames, 1)
+	frame := result.Frames[0]
+	_, err = frame.MarshalArrow()
+	require.NoError(t, err)
+	for i := 0; i < frame.Rows(); i++ {
+		require.Empty(t, frameRecord(t, frame, i)["error"])
+	}
+	require.Equal(t, 3, frame.Rows())
+	require.Equal(t, map[string]any{"occurredAt": "2026-11-24T22:10:00.1234567Z", "entityId": "a", "entityName": "first-entity", "displayName": "First", "previousState": "Unknown", "newState": "Healthy", "error": ""}, frameRecord(t, frame, 0))
+	require.Equal(t, "second-entity", frameRecord(t, frame, 1)["entityName"])
+	require.Equal(t, "Unhealthy", frameRecord(t, frame, 1)["newState"])
+	require.Equal(t, "Degraded", frameRecord(t, frame, 2)["newState"])
+}
+
+func TestBackendQueryEmptyEntitiesKeepsTypedSchema(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		t.Run(fmt.Sprint(history), func(t *testing.T) {
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/entities") {
+					return jsonResponse(200, `{"value":[]}`), nil
+				}
+				return armResponse(req)
+			}, func(req *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("unexpected health request for empty entity list")
+			})
+			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(history)}, info, client, testAudience, false)
+			require.NoError(t, err)
+			result := response.Responses["A"]
+			require.NoError(t, result.Error)
+			require.Len(t, result.Frames, 1)
+			for _, frame := range result.Frames {
+				_, err := frame.MarshalArrow()
+				require.NoError(t, err)
+				require.Zero(t, frame.Rows())
+				require.NotEmpty(t, frame.Fields)
 			}
 		})
 	}

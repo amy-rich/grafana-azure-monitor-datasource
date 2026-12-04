@@ -12,27 +12,42 @@ import (
 )
 
 type entityResult struct {
-	EntityName  string             `json:"entityName"`
-	Snapshot    json.RawMessage    `json:"snapshot,omitempty"`
-	Transitions *[]json.RawMessage `json:"transitions,omitempty"`
-	Error       string             `json:"error,omitempty"`
+	EntityName  string
+	Snapshot    entitySnapshot
+	Transitions []entityTransition
+	Error       string
+}
+
+type entitySnapshot struct {
+	EntityName  string `json:"entityName"`
+	HealthState string `json:"healthState"`
+}
+
+type entityTransition struct {
+	PreviousState string    `json:"previousState"`
+	NewState      string    `json:"newState"`
+	OccurredAt    time.Time `json:"occurredAt"`
 }
 
 func readEntity(ctx context.Context, client *http.Client, endpoint *url.URL, name string, timeRange backend.TimeRange, history bool) entityResult {
 	result := entityResult{EntityName: name}
-	target := endpoint.JoinPath("api", "entities", name)
+	path := "/api/entities/" + name
 	params := url.Values{"api-version": {DataPlaneAPIVersion}}
 	if history {
-		target = target.JoinPath("transitions")
+		path += "/transitions"
 		params.Set("startAt", timeRange.From.UTC().Format(time.RFC3339Nano))
 		params.Set("endAt", timeRange.To.UTC().Format(time.RFC3339Nano))
 	} else {
 		params.Set("timestamp", timeRange.To.UTC().Format(time.RFC3339Nano))
 	}
-	target.RawQuery = params.Encode()
+	target, err := requestURL(endpoint.String(), path, params)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
 	if err := fetchEntity(ctx, client, target, history, &result); err != nil {
 		result.Error = err.Error()
-		result.Snapshot, result.Transitions = nil, nil
+		result.Snapshot, result.Transitions = entitySnapshot{}, nil
 	}
 	return result
 }
@@ -42,11 +57,7 @@ func fetchEntity(ctx context.Context, client *http.Client, target *url.URL, hist
 		if err := getJSON(ctx, client, target, &result.Snapshot); err != nil {
 			return err
 		}
-		var snapshot struct {
-			EntityName  string `json:"entityName"`
-			HealthState string `json:"healthState"`
-		}
-		if err := json.Unmarshal(result.Snapshot, &snapshot); err != nil || snapshot.EntityName != result.EntityName || snapshot.HealthState == "" {
+		if result.Snapshot.EntityName != result.EntityName || result.Snapshot.HealthState == "" {
 			return fmt.Errorf("the snapshot is missing its expected entityName or healthState")
 		}
 		return nil
@@ -56,19 +67,11 @@ func fetchEntity(ctx context.Context, client *http.Client, target *url.URL, hist
 		return err
 	}
 	for _, raw := range transitions {
-		var transition struct {
-			PreviousState string    `json:"previousState"`
-			NewState      string    `json:"newState"`
-			OccurredAt    time.Time `json:"occurredAt"`
-		}
+		var transition entityTransition
 		if err := json.Unmarshal(raw, &transition); err != nil || transition.PreviousState == "" || transition.NewState == "" || transition.OccurredAt.IsZero() {
 			return fmt.Errorf("Health Models history contains a malformed transition")
 		}
+		result.Transitions = append(result.Transitions, transition)
 	}
-	// Keep an empty history as an array, not an omitted field.
-	if transitions == nil {
-		transitions = []json.RawMessage{}
-	}
-	result.Transitions = &transitions
 	return nil
 }

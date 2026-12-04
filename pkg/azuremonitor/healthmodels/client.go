@@ -44,6 +44,9 @@ func requestURL(base, path string, params url.Values) (*url.URL, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("Health Models requires a valid HTTPS service URL")
 	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
 	u = u.JoinPath(path)
 	u.RawQuery = params.Encode()
 	return u, nil

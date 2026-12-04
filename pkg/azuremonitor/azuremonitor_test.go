@@ -795,6 +795,10 @@ func TestHealthModelsQueriesExecuteThroughBackendMux(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, result.Responses["A"].Error)
-	require.Len(t, result.Responses["A"].Frames, 4)
+	require.Len(t, result.Responses["A"].Frames, 1)
+	snapshot := result.Responses["A"].Frames[0]
+	require.Equal(t, "timestamp", snapshot.Fields[0].Name)
+	require.Equal(t, "healthState", snapshot.Fields[4].Name)
+	require.Equal(t, "Healthy", *snapshot.Fields[4].At(0).(*string))
 	require.Equal(t, 1, healthCalls)
 }

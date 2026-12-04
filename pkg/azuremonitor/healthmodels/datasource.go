@@ -81,19 +81,9 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
-	var modelJSON json.RawMessage
-	if err := getJSON(ctx, &armClient, modelURL, &modelJSON); err != nil {
+	var metadata healthModel
+	if err := getJSON(ctx, &armClient, modelURL, &metadata); err != nil {
 		return backend.DataResponse{}, err
-	}
-	var metadata struct {
-		ID         string `json:"id"`
-		Name       string `json:"name"`
-		Properties struct {
-			DataPlaneURI string `json:"dataPlaneUri"`
-		} `json:"properties"`
-	}
-	if err := json.Unmarshal(modelJSON, &metadata); err != nil {
-		return backend.DataResponse{}, fmt.Errorf("decode Health Model metadata: %w", err)
 	}
 	if !strings.EqualFold(metadata.ID, modelID) || metadata.Name == "" {
 		return backend.DataResponse{}, fmt.Errorf("Health Model metadata is missing its expected id or name")
@@ -104,41 +94,19 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	}
 	entityURL := modelURL.JoinPath("entities")
 	entityURL.RawQuery = modelURL.RawQuery
-	entities, err := getPages(ctx, &armClient, entityURL)
+	entityRecords, err := getPages(ctx, &armClient, entityURL)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
+	entities := make([]entityDefinition, len(entityRecords))
 	names := make([]string, len(entities))
 	seen := make(map[string]bool)
-	for i, raw := range entities {
-		var entity struct {
-			ID         string         `json:"id"`
-			Name       string         `json:"name"`
-			Properties map[string]any `json:"properties"`
-		}
-		if err := json.Unmarshal(raw, &entity); err != nil || entity.ID == "" || !entityNamePattern.MatchString(entity.Name) || entity.Properties == nil || seen[entity.Name] {
+	for i, raw := range entityRecords {
+		entity := &entities[i]
+		if err := json.Unmarshal(raw, entity); err != nil || entity.ID == "" || !entityNamePattern.MatchString(entity.Name) || entity.Properties == nil || seen[entity.Name] {
 			return backend.DataResponse{}, fmt.Errorf("the entity list contains a malformed or duplicate entity")
 		}
 		names[i], seen[entity.Name] = entity.Name, true
-	}
-	relationshipURL := modelURL.JoinPath("relationships")
-	relationshipURL.RawQuery = modelURL.RawQuery
-	relationships, err := getPages(ctx, &armClient, relationshipURL)
-	if err != nil {
-		return backend.DataResponse{}, err
-	}
-	for _, raw := range relationships {
-		var relationship struct {
-			ID         string `json:"id"`
-			Name       string `json:"name"`
-			Properties struct {
-				Parent string `json:"parentEntityName"`
-				Child  string `json:"childEntityName"`
-			} `json:"properties"`
-		}
-		if err := json.Unmarshal(raw, &relationship); err != nil || relationship.ID == "" || relationship.Name == "" || relationship.Properties.Parent == "" || relationship.Properties.Child == "" {
-			return backend.DataResponse{}, fmt.Errorf("the relationship list contains a malformed relationship")
-		}
 	}
 	results := make([]entityResult, len(names))
 	for offset := 0; offset < len(names); offset += maxConcurrentReads {
@@ -156,26 +124,7 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	if err := ctx.Err(); err != nil {
 		return backend.DataResponse{}, err
 	}
-	resultName := "snapshots"
-	if history {
-		resultName = "transitions"
-	}
-	resultFrame, err := jsonFrame(resultName, query.RefID, results)
-	if err != nil {
-		return backend.DataResponse{}, err
-	}
-	frames := data.Frames{}
-	for _, item := range []struct {
-		name    string
-		records []json.RawMessage
-	}{{"healthModel", []json.RawMessage{modelJSON}}, {"entities", entities}, {"relationships", relationships}} {
-		frame, err := jsonFrame(item.name, query.RefID, item.records)
-		if err != nil {
-			return backend.DataResponse{}, err
-		}
-		frames = append(frames, frame)
-	}
-	frames = append(frames, resultFrame)
+	resultFrame := responseFrame(query, entities, results, history)
 	failed, firstFailure := 0, ""
 	for _, result := range results {
 		if result.Error != "" {
@@ -194,21 +143,6 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 				fmt.Errorf("all %d Health Model entity reads failed; first failure for %s", failed, firstFailure)))
 		}
 	}
-	response.Frames = frames
+	response.Frames = data.Frames{resultFrame}
 	return response, nil
-}
-
-func jsonFrame[T any](name, refID string, records []T) (*data.Frame, error) {
-	values := make([]*json.RawMessage, 0, len(records))
-	for _, record := range records {
-		body, err := json.Marshal(record)
-		if err != nil {
-			return nil, fmt.Errorf("encode Health Models %s: %w", name, err)
-		}
-		value := json.RawMessage(body)
-		values = append(values, &value)
-	}
-	frame := data.NewFrame(name, data.NewField("data", nil, values))
-	frame.RefID = refID
-	return frame, nil
 }
