@@ -24,6 +24,29 @@ type entityDefinition struct {
 	} `json:"properties"`
 }
 
+type relationshipDefinition struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Properties struct {
+		ParentEntityName string `json:"parentEntityName"`
+		ChildEntityName  string `json:"childEntityName"`
+	} `json:"properties"`
+}
+
+func relationshipsFrame(refID string, relationships []relationshipDefinition) *data.Frame {
+	frame := data.NewFrame("relationships",
+		data.NewField("relationshipId", nil, []string{}),
+		data.NewField("relationshipName", nil, []string{}),
+		data.NewField("parentEntityName", nil, []string{}),
+		data.NewField("childEntityName", nil, []string{}))
+	frame.RefID = refID
+	frame.Meta = &data.FrameMeta{PreferredVisualization: data.VisTypeTable}
+	for _, relationship := range relationships {
+		frame.AppendRow(relationship.ID, relationship.Name, relationship.Properties.ParentEntityName, relationship.Properties.ChildEntityName)
+	}
+	return frame
+}
+
 func responseFrame(query backend.DataQuery, entities []entityDefinition, results []entityResult, history bool) *data.Frame {
 	var resultFrame *data.Frame
 	if history {

@@ -35,6 +35,8 @@ func armResponse(req *http.Request) (*http.Response, error) {
 		return jsonResponse(200, fmt.Sprintf(`{"id":%q,"name":"model-1","location":"uksouth","tags":{"keep":"yes"},"properties":{"dataPlaneUri":%q}}`, testModelID, testEndpoint)), nil
 	case testModelID + "/entities":
 		return jsonResponse(200, `{"value":[{"id":"child-id","name":"child-entity","properties":{"displayName":"Child"}}]}`), nil
+	case testModelID + "/relationships":
+		return jsonResponse(200, `{"value":[]}`), nil
 	default:
 		return nil, fmt.Errorf("unexpected ARM operation: %s", req.URL)
 	}
@@ -82,8 +84,8 @@ func TestBackendQueryResolvesEndpointAndBuildsFrames(t *testing.T) {
 				require.NoError(t, err)
 				result := response.Responses["A"]
 				require.NoError(t, result.Error)
-				require.Len(t, result.Frames, 1)
-				require.Equal(t, 2, armCalls)
+				require.Len(t, result.Frames, 2)
+				require.Equal(t, 3, armCalls)
 				for _, frame := range result.Frames {
 					_, err := frame.MarshalArrow()
 					require.NoError(t, err)
@@ -180,7 +182,7 @@ func TestBackendQueryKeepsPartialAndAllEntityFailures(t *testing.T) {
 				response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(history)}, info, client, testAudience, false)
 				require.NoError(t, err)
 				result := response.Responses["A"]
-				require.Len(t, result.Frames, 1)
+				require.Len(t, result.Frames, 2)
 				require.Contains(t, frameRecord(t, result.Frames[0], 1)["error"], "Health read denied")
 				failure := frameRecord(t, result.Frames[0], 1)
 				require.Equal(t, "failed-entity", failure["entityName"])
@@ -313,7 +315,7 @@ func TestBackendQueryMixedFailuresPreservePluginErrorSource(t *testing.T) {
 	result := response.Responses["A"]
 	require.ErrorContains(t, result.Error, "all 2")
 	require.Equal(t, backend.ErrorSourcePlugin, result.ErrorSource)
-	require.Len(t, result.Frames, 1)
+	require.Len(t, result.Frames, 2)
 	require.Contains(t, frameRecord(t, result.Frames[0], 0)["error"], "Access denied")
 	require.Contains(t, frameRecord(t, result.Frames[0], 1)["error"], "decode Health Models response")
 }
@@ -334,7 +336,7 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 			require.NoError(t, err)
 			if mode == "empty" {
 				require.NoError(t, response.Responses["A"].Error)
-				require.Len(t, response.Responses["A"].Frames, 1)
+				require.Len(t, response.Responses["A"].Frames, 2)
 				require.Zero(t, response.Responses["A"].Frames[0].Rows())
 				require.Equal(t, data.FieldTypeNullableTime, response.Responses["A"].Frames[0].Fields[0].Type())
 			} else {
@@ -368,7 +370,7 @@ func TestBackendQueryHistoryFlattensAndSortsTransitions(t *testing.T) {
 	require.NoError(t, err)
 	result := response.Responses["A"]
 	require.NoError(t, result.Error)
-	require.Len(t, result.Frames, 1)
+	require.Len(t, result.Frames, 2)
 	frame := result.Frames[0]
 	_, err = frame.MarshalArrow()
 	require.NoError(t, err)
@@ -397,12 +399,104 @@ func TestBackendQueryEmptyEntitiesKeepsTypedSchema(t *testing.T) {
 			require.NoError(t, err)
 			result := response.Responses["A"]
 			require.NoError(t, result.Error)
-			require.Len(t, result.Frames, 1)
+			require.Len(t, result.Frames, 2)
+			require.Equal(t, "relationships", result.Frames[1].Name)
+			for _, field := range result.Frames[1].Fields {
+				require.Equal(t, data.FieldTypeString, field.Type())
+			}
 			for _, frame := range result.Frames {
 				_, err := frame.MarshalArrow()
 				require.NoError(t, err)
 				require.Zero(t, frame.Rows())
 				require.NotEmpty(t, frame.Fields)
+			}
+		})
+	}
+}
+
+func TestBackendQueryReturnsPaginatedRelationships(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		t.Run(fmt.Sprint(history), func(t *testing.T) {
+			relationshipCalls := 0
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/relationships") {
+					relationshipCalls++
+					if req.URL.Query().Get("page") == "2" {
+						return jsonResponse(200, `{"value":[{"id":"relationship-b","name":"second-link","properties":{"parentEntityName":"parent-entity","childEntityName":"child-entity"}}]}`), nil
+					}
+					require.Equal(t, ARMApiVersion, req.URL.Query().Get("api-version"))
+					require.Equal(t, "2026-11-24T23:00:00Z", req.URL.Query().Get("timestamp"))
+					return jsonResponse(200, `{"value":[{"id":"relationship-a","name":"first-link","properties":{"parentEntityName":"root-entity","childEntityName":"parent-entity"}}],"nextLink":"?page=2"}`), nil
+				}
+				return armResponse(req)
+			}, func(req *http.Request) (*http.Response, error) {
+				if history {
+					return jsonResponse(200, `{"value":[]}`), nil
+				}
+				return jsonResponse(200, `{"entityName":"child-entity","healthState":"Healthy"}`), nil
+			})
+			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(history)}, info, client, testAudience, false)
+			require.NoError(t, err)
+			result := response.Responses["A"]
+			require.NoError(t, result.Error)
+			require.Equal(t, 2, relationshipCalls)
+			require.Len(t, result.Frames, 2)
+			frame := result.Frames[1]
+			require.Equal(t, "relationships", frame.Name)
+			require.Equal(t, "A", frame.RefID)
+			require.Equal(t, 2, frame.Rows())
+			require.Equal(t, map[string]any{
+				"relationshipId": "relationship-a", "relationshipName": "first-link",
+				"parentEntityName": "root-entity", "childEntityName": "parent-entity",
+			}, frameRecord(t, frame, 0))
+			require.Equal(t, map[string]any{
+				"relationshipId": "relationship-b", "relationshipName": "second-link",
+				"parentEntityName": "parent-entity", "childEntityName": "child-entity",
+			}, frameRecord(t, frame, 1))
+			for _, field := range frame.Fields {
+				require.Equal(t, data.FieldTypeString, field.Type())
+			}
+			_, err = frame.MarshalArrow()
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
+	for _, mode := range []string{"HTTP", "decode", "missing parent", "missing child"} {
+		t.Run(mode, func(t *testing.T) {
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/relationships") {
+					switch mode {
+					case "HTTP":
+						return jsonResponse(403, `{"error":{"message":"Relationships denied"}}`), nil
+					case "decode":
+						return jsonResponse(200, `{"value":[{"properties":{"parentEntityName":123}}]}`), nil
+					case "missing parent":
+						return jsonResponse(200, `{"value":[{"id":"link","name":"link","properties":{"childEntityName":"child-entity"}}]}`), nil
+					default:
+						return jsonResponse(200, `{"value":[{"id":"link","name":"link","properties":{"parentEntityName":"root-entity"}}]}`), nil
+					}
+				}
+				return armResponse(req)
+			}, func(req *http.Request) (*http.Response, error) {
+				t.Error("health reads must not run after a relationship failure")
+				return nil, fmt.Errorf("unexpected health read")
+			})
+			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(false)}, info, client, testAudience, false)
+			require.NoError(t, err)
+			result := response.Responses["A"]
+			require.Error(t, result.Error)
+			require.Empty(t, result.Frames)
+			switch mode {
+			case "decode":
+				require.Equal(t, backend.ErrorSourcePlugin, result.ErrorSource)
+				require.ErrorContains(t, result.Error, "decode Health Models relationship")
+			case "HTTP":
+				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
+				require.ErrorContains(t, result.Error, "Relationships denied")
+			default:
+				require.ErrorContains(t, result.Error, "malformed relationship")
 			}
 		})
 	}

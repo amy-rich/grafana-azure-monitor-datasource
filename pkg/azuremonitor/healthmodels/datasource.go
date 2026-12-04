@@ -114,6 +114,22 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 		}
 		names[i], seen[entity.Name] = entity.Name, true
 	}
+	relationshipURL := modelURL.JoinPath("relationships")
+	relationshipURL.RawQuery = modelURL.RawQuery
+	relationshipRecords, err := getPages(ctx, &armClient, relationshipURL)
+	if err != nil {
+		return backend.DataResponse{}, err
+	}
+	relationships := make([]relationshipDefinition, len(relationshipRecords))
+	for i, raw := range relationshipRecords {
+		relationship := &relationships[i]
+		if err := json.Unmarshal(raw, relationship); err != nil {
+			return backend.DataResponse{}, backend.PluginError(fmt.Errorf("decode Health Models relationship: %w", err))
+		}
+		if relationship.ID == "" || relationship.Name == "" || relationship.Properties.ParentEntityName == "" || relationship.Properties.ChildEntityName == "" {
+			return backend.DataResponse{}, fmt.Errorf("the relationship list contains a malformed relationship")
+		}
+	}
 	results := make([]entityResult, len(names))
 	for offset := 0; offset < len(names); offset += maxConcurrentReads {
 		if err := ctx.Err(); err != nil {
@@ -153,6 +169,6 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 				fmt.Errorf("all %d Health Model entity reads failed; first failure for %s", failed, firstFailure), errorSource))
 		}
 	}
-	response.Frames = data.Frames{resultFrame}
+	response.Frames = data.Frames{resultFrame, relationshipsFrame(query.RefID, relationships)}
 	return response, nil
 }
