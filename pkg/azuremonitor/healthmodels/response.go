@@ -120,10 +120,9 @@ func historyFrame(entities []entityDefinition, results []entityResult) *data.Fra
 		data.NewField("entityName", nil, []string{}),
 		data.NewField("displayName", nil, []string{}),
 		data.NewField("previousState", nil, []*string{}),
-		data.NewField("newState", nil, []*string{}),
-		data.NewField("error", nil, []string{}))
+		data.NewField("newState", nil, []*string{}))
 	for _, row := range rows {
-		frame.AppendRow(row.timestamp, row.entity.ID, row.entity.Name, row.entity.Properties.DisplayName, row.previousState, row.newState, "")
+		frame.AppendRow(row.timestamp, row.entity.ID, row.entity.Name, row.entity.Properties.DisplayName, row.previousState, row.newState)
 	}
 	return frame
 }

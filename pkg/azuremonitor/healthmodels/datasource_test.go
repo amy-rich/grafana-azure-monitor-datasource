@@ -540,10 +540,10 @@ func TestBackendQueryHistoryFlattensAndSortsTransitions(t *testing.T) {
 	_, err = frame.MarshalArrow()
 	require.NoError(t, err)
 	for i := 0; i < frame.Rows(); i++ {
-		require.Empty(t, frameRecord(t, frame, i)["error"])
+		require.NotContains(t, frameRecord(t, frame, i), "error")
 	}
 	require.Equal(t, 3, frame.Rows())
-	require.Equal(t, map[string]any{"occurredAt": "2026-11-24T22:10:00.1234567Z", "entityId": "a", "entityName": "first-entity", "displayName": "First", "previousState": "Unknown", "newState": "Healthy", "error": ""}, frameRecord(t, frame, 0))
+	require.Equal(t, map[string]any{"occurredAt": "2026-11-24T22:10:00.1234567Z", "entityId": "a", "entityName": "first-entity", "displayName": "First", "previousState": "Unknown", "newState": "Healthy"}, frameRecord(t, frame, 0))
 	require.Equal(t, "second-entity", frameRecord(t, frame, 1)["entityName"])
 	require.Equal(t, "Unhealthy", frameRecord(t, frame, 1)["newState"])
 	require.Equal(t, "Degraded", frameRecord(t, frame, 2)["newState"])
