@@ -167,6 +167,82 @@ func TestBackendQueryIgnoresLegacyBrowserEndpoint(t *testing.T) {
 	require.NoError(t, response.Responses["A"].Error)
 }
 
+func TestBackendQuerySharesARMResourcesWithinBatch(t *testing.T) {
+	for _, mode := range []string{"same model and time", "same time in another zone", "different model", "different time"} {
+		t.Run(mode, func(t *testing.T) {
+			queries := []backend.DataQuery{testQuery(false), testQuery(true)}
+			queries[1].RefID = "B"
+			expectedARMCalls := 3
+			switch mode {
+			case "same time in another zone":
+				queries[1].TimeRange.To = queries[1].TimeRange.To.In(time.FixedZone("offset", 3600))
+			case "different model":
+				queries[1].JSON = json.RawMessage(strings.Replace(string(queries[1].JSON), "model-1", "model-2", 1))
+				expectedARMCalls = 6
+			case "different time":
+				queries[1].TimeRange.To = queries[1].TimeRange.To.Add(time.Minute)
+				expectedARMCalls = 6
+			}
+			armCalls := 0
+			var healthCalls atomic.Int32
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				armCalls++
+				if strings.HasSuffix(req.URL.Path, "/entities") {
+					return jsonResponse(200, `{"value":[{"id":"child-id","name":"child-entity","properties":{"displayName":"Child"}}]}`), nil
+				}
+				if strings.HasSuffix(req.URL.Path, "/relationships") {
+					return jsonResponse(200, `{"value":[]}`), nil
+				}
+				return jsonResponse(200, fmt.Sprintf(`{"id":%q,"name":"model","properties":{"dataPlaneUri":%q}}`, req.URL.Path, testEndpoint)), nil
+			}, func(req *http.Request) (*http.Response, error) {
+				healthCalls.Add(1)
+				if strings.HasSuffix(req.URL.Path, "/transitions") {
+					return jsonResponse(200, `{"value":[]}`), nil
+				}
+				return jsonResponse(200, `{"entityName":"child-entity","healthState":"Healthy"}`), nil
+			})
+			ds := &Datasource{}
+			for batch := 1; batch <= 2; batch++ {
+				response, err := ds.ExecuteTimeSeriesQuery(context.Background(), queries, info, client, testAudience, false)
+				require.NoError(t, err)
+				for _, refID := range []string{"A", "B"} {
+					result := response.Responses[refID]
+					require.NoError(t, result.Error)
+					require.Len(t, result.Frames, 2)
+					for _, frame := range result.Frames {
+						require.Equal(t, refID, frame.RefID)
+					}
+				}
+				require.Equal(t, "snapshots", response.Responses["A"].Frames[0].Name)
+				require.Equal(t, "transitions", response.Responses["B"].Frames[0].Name)
+				require.Equal(t, expectedARMCalls*batch, armCalls)
+				require.Equal(t, int32(2*batch), healthCalls.Load())
+			}
+		})
+	}
+}
+
+func TestBackendQueryRetriesFailedARMReadsWithinBatch(t *testing.T) {
+	armCalls := 0
+	info, client := testServices(func(req *http.Request) (*http.Response, error) {
+		armCalls++
+		if armCalls == 1 {
+			return jsonResponse(503, `{"error":{"message":"Temporarily unavailable"}}`), nil
+		}
+		return armResponse(req)
+	}, func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"entityName":"child-entity","healthState":"Healthy"}`), nil
+	})
+	queries := []backend.DataQuery{testQuery(false), testQuery(false)}
+	queries[1].RefID = "B"
+	response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), queries, info, client, testAudience, false)
+	require.NoError(t, err)
+	require.ErrorContains(t, response.Responses["A"].Error, "Temporarily unavailable")
+	require.Equal(t, backend.ErrorSourceDownstream, response.Responses["A"].ErrorSource)
+	require.NoError(t, response.Responses["B"].Error)
+	require.Equal(t, 4, armCalls)
+}
+
 func TestBackendQueryKeepsPartialAndAllEntityFailures(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		for _, all := range []bool{false, true} {

@@ -31,14 +31,32 @@ type queryResources struct {
 	client        *http.Client
 }
 
+type queryResourceLoader func(modelID string, timestamp time.Time) (*queryResources, error)
+
 func (d *Datasource) ResourceRequest(rw http.ResponseWriter, _ *http.Request, _ *http.Client) (http.ResponseWriter, error) {
 	return rw, fmt.Errorf("Health Models data is only available through query execution")
 }
 
 func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backend.DataQuery, info types.DatasourceInfo, client *http.Client, audience string, _ bool) (*backend.QueryDataResponse, error) {
+	type resourceKey struct {
+		modelID   string
+		timestamp time.Time
+	}
+	cache := make(map[resourceKey]*queryResources)
+	loadResources := func(modelID string, timestamp time.Time) (*queryResources, error) {
+		key := resourceKey{modelID: strings.ToLower(modelID), timestamp: timestamp.UTC()}
+		if resources, ok := cache[key]; ok {
+			return resources, nil
+		}
+		resources, err := loadQueryResources(ctx, modelID, timestamp, info, client, audience)
+		if err == nil {
+			cache[key] = resources
+		}
+		return resources, err
+	}
 	response := backend.NewQueryDataResponse()
 	for _, query := range queries {
-		result, err := executeQuery(ctx, query, info, client, audience)
+		result, err := executeQuery(ctx, query, loadResources)
 		if err != nil {
 			result = backend.ErrorResponseWithErrorSource(err)
 		}
@@ -47,7 +65,7 @@ func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backe
 	return response, nil
 }
 
-func executeQuery(ctx context.Context, query backend.DataQuery, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
+func executeQuery(ctx context.Context, query backend.DataQuery, loadResources queryResourceLoader) (backend.DataResponse, error) {
 	var model dataquery.AzureMonitorQuery
 	if err := json.Unmarshal(query.JSON, &model); err != nil {
 		return backend.DataResponse{}, backend.PluginError(fmt.Errorf("decode Health Models query: %w", err))
@@ -70,19 +88,19 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	}
 	switch *healthQuery.QueryType {
 	case dataquery.AzureHealthModelsQueryTypeEntityHealthSnapshot:
-		return executeSnapshotQuery(ctx, query, modelID, info, client, audience)
+		return executeSnapshotQuery(ctx, query, modelID, loadResources)
 	case dataquery.AzureHealthModelsQueryTypeEntityHealthHistory:
-		return executeHistoryQuery(ctx, query, modelID, info, client, audience)
+		return executeHistoryQuery(ctx, query, modelID, loadResources)
 	default:
 		return backend.DataResponse{}, backend.DownstreamErrorf("unsupported Health Models query type: %s", *healthQuery.QueryType)
 	}
 }
 
-func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID string, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
+func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID string, loadResources queryResourceLoader) (backend.DataResponse, error) {
 	if query.TimeRange.To.IsZero() {
 		return backend.DataResponse{}, backend.DownstreamErrorf("Health Models requires a valid query time range")
 	}
-	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience)
+	resources, err := loadResources(modelID, query.TimeRange.To)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
@@ -96,11 +114,11 @@ func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID 
 	return entityResponse(query.RefID, frame, results, resources.relationships), nil
 }
 
-func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID string, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
+func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID string, loadResources queryResourceLoader) (backend.DataResponse, error) {
 	if query.TimeRange.To.IsZero() || query.TimeRange.From.IsZero() || !query.TimeRange.From.Before(query.TimeRange.To) {
 		return backend.DataResponse{}, backend.DownstreamErrorf("Health Models requires a valid query time range")
 	}
-	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience)
+	resources, err := loadResources(modelID, query.TimeRange.To)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
