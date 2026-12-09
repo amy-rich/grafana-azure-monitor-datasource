@@ -8,10 +8,10 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/grafana-azure-monitor-datasource/pkg/azuremonitor/kinds/dataquery"
 	"github.com/grafana/grafana-azure-monitor-datasource/pkg/azuremonitor/types"
@@ -185,17 +185,19 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 
 func readEntities(ctx context.Context, entities []entityDefinition, read func(string) entityResult) ([]entityResult, error) {
 	results := make([]entityResult, len(entities))
-	for offset := 0; offset < len(entities); offset += maxConcurrentReads {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var group sync.WaitGroup
-		for i := offset; i < min(offset+maxConcurrentReads, len(entities)); i++ {
-			group.Go(func() {
-				results[i] = read(entities[i].Name)
-			})
-		}
-		group.Wait()
+	var group errgroup.Group
+	group.SetLimit(maxConcurrentReads)
+	for i := range entities {
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			results[i] = read(entities[i].Name)
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

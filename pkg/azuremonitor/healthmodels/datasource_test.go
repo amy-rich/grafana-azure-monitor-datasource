@@ -284,6 +284,59 @@ func TestBackendQueryCancellation(t *testing.T) {
 	require.Empty(t, response.Responses["A"].Frames)
 }
 
+func TestReadEntitiesRefillsAvailableSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	entities := make([]entityDefinition, maxConcurrentReads+1)
+	for i := range entities {
+		entities[i].Name = fmt.Sprint(i)
+	}
+	started := make(chan string, len(entities))
+	release := make(chan struct{}, len(entities))
+	done := make(chan struct{})
+	var active atomic.Int32
+	var results []entityResult
+	var err error
+	go func() {
+		defer close(done)
+		results, err = readEntities(ctx, entities, func(name string) entityResult {
+			if count := active.Add(1); count > maxConcurrentReads {
+				t.Errorf("too many concurrent reads: %d", count)
+			}
+			defer active.Add(-1)
+			started <- name
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return entityResult{EntityName: name}
+		})
+	}()
+	defer func() { cancel(); <-done }()
+	for range maxConcurrentReads {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("initial reads did not start")
+		}
+	}
+	release <- struct{}{}
+	select {
+	case name := <-started:
+		require.Equal(t, entities[maxConcurrentReads].Name, name)
+	case <-ctx.Done():
+		t.Fatal("next entity did not start when one slot became available")
+	}
+	for range entities {
+		release <- struct{}{}
+	}
+	<-done
+	require.NoError(t, err)
+	for i, result := range results {
+		require.Equal(t, entities[i].Name, result.EntityName)
+	}
+}
+
 func TestBackendQueryPreservesErrorSources(t *testing.T) {
 	for _, mode := range []string{"query", "model", "entity list", "entity", "snapshot", "transition list", "transition", "HTTP", "connection"} {
 		t.Run(mode, func(t *testing.T) {
