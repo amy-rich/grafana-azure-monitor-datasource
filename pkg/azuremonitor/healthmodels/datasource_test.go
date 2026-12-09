@@ -266,6 +266,9 @@ func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
 			require.Zero(t, healthCalls.Load())
 			if mode == "ARM error" {
 				require.ErrorContains(t, result.Error, "API version unavailable")
+				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
+			} else {
+				require.NotEqual(t, backend.ErrorSourceDownstream, result.ErrorSource)
 			}
 		})
 	}
@@ -281,6 +284,7 @@ func TestBackendQueryCancellation(t *testing.T) {
 	response, err := (&Datasource{}).ExecuteTimeSeriesQuery(ctx, []backend.DataQuery{testQuery(false)}, info, client, testAudience, false)
 	require.NoError(t, err)
 	require.ErrorIs(t, response.Responses["A"].Error, context.Canceled)
+	require.Equal(t, backend.ErrorSourceDownstream, response.Responses["A"].ErrorSource)
 	require.Empty(t, response.Responses["A"].Frames)
 }
 
@@ -403,7 +407,7 @@ func TestBackendQueryMixedFailuresPreservePluginErrorSource(t *testing.T) {
 }
 
 func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
-	for _, mode := range []string{"empty", "snapshot", "history"} {
+	for _, mode := range []string{"empty", "snapshot", "history", "missing state"} {
 		t.Run(mode, func(t *testing.T) {
 			info, client := testServices(armResponse, func(req *http.Request) (*http.Response, error) {
 				body := `{"value":[]}`
@@ -411,6 +415,8 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 					body = `{"entityName":"wrong-entity","healthState":"Healthy"}`
 				} else if mode == "history" {
 					body = `{"value":[{"previousState":"Unknown","newState":"Healthy","occurredAt":"invalid"}]}`
+				} else if mode == "missing state" {
+					body = `{"value":[{"newState":"Healthy","occurredAt":"2026-11-24T22:30:00Z"}]}`
 				}
 				return jsonResponse(200, body), nil
 			})
@@ -423,6 +429,7 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 				require.Equal(t, data.FieldTypeTime, response.Responses["A"].Frames[0].Fields[0].Type())
 			} else {
 				require.Error(t, response.Responses["A"].Error)
+				require.Equal(t, backend.ErrorSourcePlugin, response.Responses["A"].ErrorSource)
 			}
 		})
 	}
@@ -579,18 +586,21 @@ func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
 				require.ErrorContains(t, result.Error, "Relationships denied")
 			default:
 				require.ErrorContains(t, result.Error, "malformed relationship")
+				require.NotEqual(t, backend.ErrorSourceDownstream, result.ErrorSource)
 			}
 		})
 	}
 }
 
 func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
-	for _, mode := range []string{"missing model", "relative path", "wrong subscription", "unknown type", "invalid range", "missing history start", "missing snapshot end"} {
+	for _, mode := range []string{"missing model", "invalid model ID", "relative path", "wrong subscription", "unknown type", "invalid range", "missing history start", "missing snapshot end", "missing clients", "invalid ARM URL"} {
 		t.Run(mode, func(t *testing.T) {
 			query := testQuery(true)
 			switch mode {
 			case "missing model":
 				query.JSON = json.RawMessage(`{"azureHealthModels":{}}`)
+			case "invalid model ID":
+				query.JSON = json.RawMessage(strings.Replace(string(query.JSON), testModelID, "model-1", 1))
 			case "relative path":
 				query.JSON = json.RawMessage(strings.Replace(string(query.JSON), "model-1", "..", 1))
 			case "wrong subscription":
@@ -610,6 +620,13 @@ func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
 				calls++
 				return armResponse(req)
 			}, nil)
+			if mode == "missing clients" {
+				info.Services = nil
+			} else if mode == "invalid ARM URL" {
+				arm := info.Services[types.RouteAzureMonitor]
+				arm.URL = "http://management.azure.com"
+				info.Services[types.RouteAzureMonitor] = arm
+			}
 			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{query}, info, client, testAudience, false)
 			require.NoError(t, err)
 			require.Error(t, response.Responses["A"].Error)

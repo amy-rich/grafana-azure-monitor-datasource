@@ -56,7 +56,7 @@ func entityResponse(refID string, resultFrame *data.Frame, results []entityResul
 	for _, result := range results {
 		if result.Error != "" {
 			failed++
-			if result.ErrorSource == backend.ErrorSourcePlugin {
+			if result.ErrorSource != backend.ErrorSourceDownstream {
 				errorSource = backend.ErrorSourcePlugin
 			}
 			if firstFailure == "" {
