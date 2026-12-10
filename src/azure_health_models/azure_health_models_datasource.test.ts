@@ -84,6 +84,27 @@ describe('AzureHealthModelsDatasource', () => {
     expect(datasource.applyTemplateVariables(query, {}).azureHealthModels).not.toHaveProperty('dataplaneUrl');
   });
 
+  it.each([undefined, ''])(
+    'does not replace a query subscription of %p with the datasource default',
+    (subscription) => {
+      const datasource = new AzureHealthModelsDatasource(
+        createMockInstanceSetttings({ jsonData: { subscriptionId: 'default-subscription' } })
+      );
+      const query = createMockQuery({
+        subscription,
+        azureHealthModels: {
+          healthModelResourceId: modelID,
+          queryType: AzureHealthModelsQueryType.EntityHealthSnapshot,
+        },
+      });
+
+      expect(datasource.applyTemplateVariables(query, {})).toMatchObject({
+        subscription,
+        azureHealthModels: { healthModelResourceId: modelID },
+      });
+    }
+  );
+
   it('returns an empty list when the subscription cannot be resolved', async () => {
     replace = () => '';
     const datasource = new AzureHealthModelsDatasource(createMockInstanceSetttings());
@@ -106,7 +127,7 @@ describe('AzureHealthModelsDatasource', () => {
       { text: 'Health Model 1', value: `${modelID}-1` },
       { text: 'Health Model 2', value: `${modelID}-2` },
     ]);
-    expect(datasource.getResource).toHaveBeenNthCalledWith(1, `${path}?api-version=2026-11-01`);
+    expect(datasource.getResource).toHaveBeenNthCalledWith(1, `${path}?api-version=2026-12-01-preview`);
     expect(datasource.getResource).toHaveBeenNthCalledWith(2, `${path}?skiptoken=next`);
   });
 
@@ -116,7 +137,20 @@ describe('AzureHealthModelsDatasource', () => {
     datasource.getResource = jest.fn().mockResolvedValue({ value: [] });
     await datasource.getHealthModels('$sub');
     expect(datasource.getResource).toHaveBeenCalledWith(
-      'azuremonitor/subscriptions/resolved-subscription/providers/Microsoft.CloudHealth/healthmodels?api-version=2026-11-01'
+      'azuremonitor/subscriptions/resolved-subscription/providers/Microsoft.CloudHealth/healthmodels?api-version=2026-12-01-preview'
+    );
+  });
+
+  it('still uses the datasource default subscription when browsing for models', async () => {
+    const datasource = new AzureHealthModelsDatasource(
+      createMockInstanceSetttings({ jsonData: { subscriptionId: 'default-subscription' } })
+    );
+    datasource.getResource = jest.fn().mockResolvedValue({ value: [] });
+
+    await datasource.getHealthModels('');
+
+    expect(datasource.getResource).toHaveBeenCalledWith(
+      'azuremonitor/subscriptions/default-subscription/providers/Microsoft.CloudHealth/healthmodels?api-version=2026-12-01-preview'
     );
   });
 });

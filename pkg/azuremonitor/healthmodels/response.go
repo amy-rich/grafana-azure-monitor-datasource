@@ -23,6 +23,14 @@ type entityDefinition struct {
 	Properties *struct {
 		DisplayName string `json:"displayName"`
 	} `json:"properties"`
+	loadError error
+}
+
+func (e entityDefinition) displayName() string {
+	if e.Properties == nil {
+		return ""
+	}
+	return e.Properties.DisplayName
 }
 
 type relationshipDefinition struct {
@@ -60,7 +68,10 @@ func entityResponse(refID string, resultFrame *data.Frame, results []entityResul
 				errorSource = backend.ErrorSourcePlugin
 			}
 			if firstFailure == "" {
-				firstFailure = fmt.Sprintf("%s: %s", result.EntityName, result.Error)
+				firstFailure = result.Error
+				if result.EntityName != "" {
+					firstFailure = fmt.Sprintf("%s: %s", result.EntityName, result.Error)
+				}
 			}
 		}
 	}
@@ -70,7 +81,7 @@ func entityResponse(refID string, resultFrame *data.Frame, results []entityResul
 			Text: fmt.Sprintf("%d of %d Health Model entity reads failed; see each entity's error field", failed, len(results))})
 		if failed == len(results) {
 			response = backend.ErrorResponseWithErrorSource(backend.NewErrorWithSource(
-				fmt.Errorf("all %d Health Model entity reads failed; first failure for %s", failed, firstFailure), errorSource))
+				fmt.Errorf("all %d Health Model entity reads failed; first failure: %s", failed, firstFailure), errorSource))
 		}
 	}
 	response.Frames = data.Frames{resultFrame, relationshipsFrame(refID, relationships)}
@@ -90,7 +101,7 @@ func snapshotFrame(entities []entityDefinition, results []entityResult, timestam
 		if result.Error == "" {
 			state = &result.Snapshot.HealthState
 		}
-		frame.AppendRow(timestamp.UTC(), entities[i].ID, result.EntityName, entities[i].Properties.DisplayName, state, result.Error)
+		frame.AppendRow(timestamp.UTC(), entities[i].ID, result.EntityName, entities[i].displayName(), state, result.Error)
 	}
 	return frame
 }
@@ -137,7 +148,7 @@ func entityErrorsFrame(refID string, entities []entityDefinition, results []enti
 	frame.Meta = &data.FrameMeta{PreferredVisualization: data.VisTypeTable}
 	for i, result := range results {
 		if result.Error != "" {
-			frame.AppendRow(entities[i].ID, result.EntityName, entities[i].Properties.DisplayName, result.Error)
+			frame.AppendRow(entities[i].ID, result.EntityName, entities[i].displayName(), result.Error)
 		}
 	}
 	return frame
