@@ -247,7 +247,7 @@ func (ds *DataSource) newQueryMux() *datasource.QueryTypeMux {
 					responses := backend.NewQueryDataResponse()
 					for _, query := range req.Queries {
 						responses.Responses[query.RefID] = backend.ErrorResponseWithErrorSource(backend.DownstreamError(
-							fmt.Errorf("Health Models is not configured for this Azure cloud; configure an explicit Health Models customized route"),
+							fmt.Errorf("this Azure cloud is not configured for Health Models; configure an explicit Health Models customized route"),
 						))
 					}
 					return responses, nil

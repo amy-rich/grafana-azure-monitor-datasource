@@ -34,7 +34,7 @@ type queryResources struct {
 type queryResourceLoader func(modelID string, timestamp time.Time) (*queryResources, error)
 
 func (d *Datasource) ResourceRequest(rw http.ResponseWriter, _ *http.Request, _ *http.Client) (http.ResponseWriter, error) {
-	return rw, fmt.Errorf("Health Models data is only available through query execution")
+	return rw, fmt.Errorf("query execution is required to access Health Models data")
 }
 
 func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backend.DataQuery, info types.DatasourceInfo, client *http.Client, audience string, _ bool) (*backend.QueryDataResponse, error) {

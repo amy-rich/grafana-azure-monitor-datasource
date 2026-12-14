@@ -133,7 +133,7 @@ func historyFrame(entities []entityDefinition, results []entityResult) *data.Fra
 		data.NewField("previousState", nil, []*string{}),
 		data.NewField("newState", nil, []*string{}))
 	for _, row := range rows {
-		frame.AppendRow(row.timestamp, row.entity.ID, row.entity.Name, row.entity.Properties.DisplayName, row.previousState, row.newState)
+		frame.AppendRow(row.timestamp, row.entity.ID, row.entity.Name, row.entity.displayName(), row.previousState, row.newState)
 	}
 	return frame
 }

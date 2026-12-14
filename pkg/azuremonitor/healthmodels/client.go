@@ -25,15 +25,15 @@ func ValidateEndpoint(endpoint, configuredURL string) (*url.URL, error) {
 	if err != nil || allowedErr != nil || allowed.Hostname() == "" || u.Scheme != "https" ||
 		u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
 		(u.Port() != "" && u.Port() != "443") || strings.Contains(u.EscapedPath(), "%") {
-		return nil, fmt.Errorf("Health Models data-plane endpoint must be an HTTPS URL in the configured Cloud Health environment")
+		return nil, fmt.Errorf("the Health Models data-plane endpoint must be an HTTPS URL in the configured Cloud Health environment")
 	}
 	host, expected := strings.ToLower(u.Hostname()), strings.ToLower(allowed.Hostname())
 	if host != expected && !strings.HasSuffix(host, "."+expected) {
-		return nil, fmt.Errorf("Health Models data-plane endpoint is outside the configured Cloud Health environment")
+		return nil, fmt.Errorf("the Health Models data-plane endpoint is outside the configured Cloud Health environment")
 	}
 	for _, part := range strings.Split(u.Path, "/") {
 		if part == "." || part == ".." {
-			return nil, fmt.Errorf("Health Models data-plane endpoint must not contain relative path segments")
+			return nil, fmt.Errorf("the Health Models data-plane endpoint must not contain relative path segments")
 		}
 	}
 	return u, nil
@@ -42,7 +42,7 @@ func ValidateEndpoint(endpoint, configuredURL string) (*url.URL, error) {
 func requestURL(base, path string, params url.Values) (*url.URL, error) {
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("Health Models requires a valid HTTPS service URL")
+		return nil, fmt.Errorf("a valid HTTPS service URL is required for Health Models")
 	}
 	if u.Path == "" {
 		u.Path = "/"

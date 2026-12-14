@@ -91,7 +91,7 @@ func TestBackendQueryResolvesEndpointAndBuildsFrames(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, data.VisType(data.VisTypeTable), frame.Meta.PreferredVisualization)
 					for _, field := range frame.Fields {
-						require.NotEqual(t, data.FieldTypeNullableJSON, field.Type())
+						require.False(t, field.Type().JSON())
 					}
 				}
 				require.Equal(t, "model-1.data.cloudhealth.azure.com", entityRequest.URL.Host)
@@ -383,9 +383,10 @@ func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
 					return jsonResponse(400, `{"error":{"code":"NoRegisteredProviderFound","message":"API version unavailable"}}`), nil
 				case req.URL.Path == testModelID && (mode == "missing URL" || mode == "unsafe URL" || mode == "wrong model"):
 					id, endpoint := testModelID, ""
-					if mode == "unsafe URL" {
+					switch mode {
+					case "unsafe URL":
 						endpoint = "https://attacker.test"
-					} else if mode == "wrong model" {
+					case "wrong model":
 						id, endpoint = testModelID+"-other", testEndpoint
 					}
 					return jsonResponse(200, fmt.Sprintf(`{"id":%q,"name":"model-1","properties":{"dataPlaneUri":%q}}`, id, endpoint)), nil
@@ -552,11 +553,12 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			info, client := testServices(armResponse, func(req *http.Request) (*http.Response, error) {
 				body := `{"value":[]}`
-				if mode == "snapshot" {
+				switch mode {
+				case "snapshot":
 					body = `{"entityName":"wrong-entity","healthState":"Healthy"}`
-				} else if mode == "history" {
+				case "history":
 					body = `{"value":[{"previousState":"Unknown","newState":"Healthy","occurredAt":"invalid"}]}`
-				} else if mode == "missing state" {
+				case "missing state":
 					body = `{"value":[{"newState":"Healthy","occurredAt":"2026-11-24T22:30:00Z"}]}`
 				}
 				return jsonResponse(200, body), nil
@@ -769,9 +771,10 @@ func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
 				calls++
 				return armResponse(req)
 			}, nil)
-			if mode == "missing clients" {
+			switch mode {
+			case "missing clients":
 				info.Services = nil
-			} else if mode == "invalid ARM URL" {
+			case "invalid ARM URL":
 				arm := info.Services[types.RouteAzureMonitor]
 				arm.URL = "http://management.azure.com"
 				info.Services[types.RouteAzureMonitor] = arm

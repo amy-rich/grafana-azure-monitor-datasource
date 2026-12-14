@@ -67,7 +67,7 @@ func readEntityHistory(ctx context.Context, client *http.Client, endpoint *url.U
 			return entityFailure(name, backend.PluginError(fmt.Errorf("decode Health Models transition: %w", err)))
 		}
 		if transition.PreviousState == "" || transition.NewState == "" || transition.OccurredAt.IsZero() {
-			return entityFailure(name, fmt.Errorf("Health Models history contains a malformed transition"))
+			return entityFailure(name, fmt.Errorf("the Health Models history contains a malformed transition"))
 		}
 		result.Transitions = append(result.Transitions, transition)
 	}
